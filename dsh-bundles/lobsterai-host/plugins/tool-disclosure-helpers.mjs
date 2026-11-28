@@ -208,17 +208,6 @@ export function computeDeniedProgressiveTools(restrictableNames, unlockedCapabil
  * @param {Iterable<string> | undefined} [registeredServerNames]
  * @returns {string[]}
  */
-/**
- * Tools that reach the host filesystem or spawn host processes. Denied on
- * every agent turn regardless of capability unlocks or per-server MCP filters:
- * the sandbox MCP (mcp__ai__sandbox_*) stays the only execution path.
- */
-const HOST_EXECUTION_TOOLS = new Set([
-  "bash", "pwsh",
-  "job_list", "job_output", "job_kill",
-  "read", "write", "edit", "apply_patch", "read_image", "glob", "grep",
-]);
-
 export function computeCombinedDeniedTools(
   restrictableNames,
   unlockedCapabilities,
@@ -228,9 +217,6 @@ export function computeCombinedDeniedTools(
   const denied = new Set(computeDeniedProgressiveTools(restrictableNames, unlockedCapabilities));
   for (const name of computeDeniedUserMcpTools(restrictableNames, mcpToolFilters, registeredServerNames)) {
     denied.add(name);
-  }
-  for (const name of restrictableNames) {
-    if (HOST_EXECUTION_TOOLS.has(name)) denied.add(name);
   }
   return [...denied].sort();
 }
