@@ -104,7 +104,13 @@ const keyfrom = readBuildKeyfrom();
 const isChannelBuild = isTruthyBuildEnv(BuildEnv.ChannelBuild);
 const silentOnDoubleClick = isChannelBuild && isTruthyBuildEnv(BuildEnv.SilentOnDoubleClick);
 
-for (const platformName of ['mac', 'win']) {
+// Every platform needs the shared top-level extraResources (licenses, tray,
+// app icon, dsh-bundles...). Upstream only ships mac/win, so `linux` was never
+// in this list and lost all of them — most visibly dsh-bundles/lobsterai-host,
+// whose absence makes the DSH profile's bundle symlink dangle: the host plugin
+// (and its /api/lobsterai/ops routes) never loads, so `ops "health"` returns
+// HTTP 404 and the engine fails to start.
+for (const platformName of ['mac', 'win', 'linux']) {
   mergeExtraResources(platformName);
 }
 
