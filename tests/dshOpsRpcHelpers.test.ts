@@ -1,6 +1,6 @@
 import * as path from 'path';
 import { pathToFileURL } from 'url';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 
 const HELPERS_URL = pathToFileURL(
   path.resolve('dsh-bundles/lobsterai-host/plugins/ops-rpc-helpers.mjs'),
@@ -11,6 +11,11 @@ const MODEL_BRIDGE_HELPERS_URL = pathToFileURL(
 
 type OpsRpcHelpers = {
   VALID_PERMISSION_PRESETS: Set<string>;
+  syncBoundSessionTitle: (
+    titles: { get: () => { title: string; source: { kind: string } } | undefined; rename: (session: object, title: string) => void },
+    session: object | undefined,
+    binding?: { channelTitle?: string; desktopTitle: string },
+  ) => void;
   deriveExternalTurnTraceId: (dshSessionId: string, seq: number) => string | undefined;
   extractExternalUserMessageText: (content: unknown) => string;
   mergeBoundSessionContext: (
@@ -50,6 +55,34 @@ async function loadHelpers(): Promise<OpsRpcHelpers> {
   }
   return cachedHelpers;
 }
+
+describe('bound session titles', () => {
+  test('pins the desktop title before DSH derives a fallback from the bridged prompt', async () => {
+    const { syncBoundSessionTitle } = await loadHelpers();
+    const rename = vi.fn();
+    const session = {};
+    syncBoundSessionTitle({ get: () => undefined, rename }, session, { desktopTitle: '旧对话为何会报这个错误' });
+    expect(rename).toHaveBeenCalledWith(session, '旧对话为何会报这个错误');
+  });
+
+  test('pins new and automatic titles while preserving local and native user renames', async () => {
+    const { syncBoundSessionTitle } = await loadHelpers();
+    const session = {};
+    const channelTitle = '[飞书] ou_sender';
+    const rename = vi.fn();
+    const bind = (desktopTitle: string, current?: { title: string; source: { kind: string } }) => {
+      syncBoundSessionTitle({ get: () => current, rename }, session, { desktopTitle, channelTitle });
+    };
+    bind(channelTitle);
+    bind('你好a', { title: '你好a', source: { kind: 'fallback' } });
+    bind('Greeting', { title: 'Greeting', source: { kind: 'provider' } });
+    bind('My contact', { title: 'Greeting', source: { kind: 'fallback' } });
+    bind(channelTitle, { title: 'My contact', source: { kind: 'user' } });
+    expect(rename.mock.calls).toEqual([
+      [session, channelTitle], [session, channelTitle], [session, channelTitle], [session, 'My contact'],
+    ]);
+  });
+});
 
 describe('ops-rpc-helpers mergeBoundSessionContext', () => {
   test('clears previous turn Plan Mode customSystemPrompt when explicit empty string or null is bound', async () => {
@@ -179,6 +212,24 @@ describe('ops-rpc-helpers mergeBoundSessionContext', () => {
     const nextTurn = mergeBoundSessionContext(enabled.context, { goalToolsEnabled: false });
     expect(nextTurn.context.goalToolsEnabled).toBe(true);
   });
+});
+
+test('a remote request without a delegation list has no authorized collaborators', async () => {
+  const { mergeBoundSessionContext } = await loadHelpers();
+  const { context } = mergeBoundSessionContext({}, { remoteRequestId: 'original-request' });
+  expect(context.remoteAllowedAgentIds).toEqual([]);
+  const scope = await import(pathToFileURL(path.resolve('dsh-bundles/lobsterai-host/plugins/remote-tool-scope.mjs')).href);
+  for (const tool of ['lobster_skill_install', 'create_goal', 'update_goal', 'get_goal', 'list_subagent_models', 'subagent']) {
+    expect(scope.remoteToolDenied(context, tool)).toBe(true);
+    expect(scope.remoteToolDenied({}, tool)).toBe(false);
+  }
+  expect(scope.remoteToolDenied(context, 'delegate_agent')).toBe(false);
+  const browserTool = 'mcp__lobster-browser__list_pages';
+  expect(scope.remoteToolDenied(context, browserTool, {}, false)).toBe(true);
+  expect(scope.remoteToolDenied(context, browserTool, {}, true)).toBe(false);
+  expect(scope.remoteToolDenied({}, browserTool, {}, false)).toBe(false);
+  expect(scope.remoteToolDenied(context, 'lobster_schedule', { action: 'list' })).toBe(false);
+  expect(scope.remoteToolDenied(context, 'lobster_schedule', { action: 'create' })).toBe(true);
 });
 
 describe('ops-rpc-helpers resolveFallbackAgentContextForExternalSession', () => {

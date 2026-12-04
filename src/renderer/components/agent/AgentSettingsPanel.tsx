@@ -1424,7 +1424,7 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
 
         {/* Footer */}
         <div className="flex shrink-0 items-center justify-between gap-3 border-t border-border bg-surface px-6 py-3.5">
-          <div>
+          <div className="flex items-center gap-2">
             {!isMainAgent && (
               <button
                 type="button"

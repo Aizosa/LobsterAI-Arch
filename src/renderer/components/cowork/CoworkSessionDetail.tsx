@@ -23,6 +23,7 @@ import {
 import type { CoworkBrowserAnnotationMessageBatch } from '../../../shared/cowork/browserAnnotations';
 import { COWORK_TEMP_SESSION_ID_PREFIX, CoworkOnboardingMessageKind } from '../../../shared/cowork/constants';
 import { CoworkGoalStatus } from '../../../shared/cowork/goal';
+import type { CoworkLocalInput } from '../../../shared/cowork/inputAttachments';
 import {
   COWORK_RAIL_TOOLTIP_PREVIEW_MAX_LENGTH,
   type CoworkMessageRailIndexItem,
@@ -115,7 +116,7 @@ import {
   setPlanConfirmationHandled,
 } from '../../store/slices/coworkSlice';
 import type { Artifact } from '../../types/artifact';
-import { ArtifactTypeValue, PREVIEWABLE_ARTIFACT_TYPES } from '../../types/artifact';
+import { ArtifactTypeValue, isConversationPreview } from '../../types/artifact';
 import type {
   CoworkImageAttachment,
   CoworkMessage,
@@ -262,6 +263,7 @@ import ConversationTurnRail from './ConversationTurnRail';
 import CoworkConversationSearch from './CoworkConversationSearch';
 import CoworkPromptInput, { type CoworkPromptInputRef } from './CoworkPromptInput';
 import { DshMessageDelivery, useDshMessageRecovery } from './DshMessageDelivery';
+import DshSessionObservabilityView from './DshSessionObservabilityView';
 import {
   getIMSessionDisplayTitle,
   getIMSessionPlatformIconClassName,
@@ -308,6 +310,12 @@ import {
 } from './sessionExport';
 import SessionLiveTelemetryPill from './SessionLiveTelemetryPill';
 import {
+  CoworkSessionViewMode,
+  type DshSessionObservabilityViewId,
+  extractDshSessionId,
+  resolveEffectiveSessionViewMode,
+} from './sessionObservability';
+import {
   getOpenSideChatTabTitle,
   isDefaultSideChatTitle,
 } from './sideChatHelpers';
@@ -325,6 +333,8 @@ import UserMessageInlineEditor from './UserMessageInlineEditor';
 import UserMessageItem from './UserMessageItem';
 import { resolveTurnKey, useTurnEntryAnimation } from './useTurnEntryAnimation';
 import { useUserMessageEdit } from './useUserMessageEdit';
+import { WecomRecoveryNotice } from './WecomRecoveryNotice';
+
 interface CoworkSessionDetailProps {
   onManageSkills?: () => void;
   onManageKits?: () => void;
@@ -336,6 +346,7 @@ interface CoworkSessionDetailProps {
     selectedTextSnippets?: CoworkSelectedTextSnippet[],
     browserAnnotations?: import('@shared/cowork/browserAnnotations').CoworkBrowserAnnotationMessageBatch[],
     collaborationMode?: CoworkCollaborationModeType,
+    localInput?: CoworkLocalInput,
     titleInput?: string,
     stagedAttachments?: import('@shared/attachments/types').CoworkStagedAttachmentInput[],
   ) => boolean | void | Promise<boolean | void>;
@@ -2446,6 +2457,54 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       configService.getConfig().artifactAutoPreviewEnabled,
     ),
   );
+  const [developerModeEnabled, setDeveloperModeEnabled] = useState(
+    () => Boolean(configService.getConfig().developerModeEnabled),
+  );
+  const [sessionViewMode, setSessionViewMode] = useState<CoworkSessionViewMode>(
+    CoworkSessionViewMode.Chat,
+  );
+  const [lastObservabilityView, setLastObservabilityView] = useState<DshSessionObservabilityViewId>(
+    CoworkSessionViewMode.Trajectory,
+  );
+  const [hasActivatedObservabilityView, setHasActivatedObservabilityView] = useState(false);
+  const dshSessionId = useMemo(
+    () => extractDshSessionId(currentSession?.claudeSessionId),
+    [currentSession?.claudeSessionId],
+  );
+  const effectiveSessionViewMode = resolveEffectiveSessionViewMode({
+    requestedMode: sessionViewMode,
+    developerModeEnabled,
+    dshSessionId,
+  });
+
+  useEffect(() => {
+    if (
+      effectiveSessionViewMode === CoworkSessionViewMode.Trajectory
+      || effectiveSessionViewMode === CoworkSessionViewMode.Stats
+    ) {
+      setHasActivatedObservabilityView(true);
+      setLastObservabilityView(effectiveSessionViewMode);
+    }
+  }, [effectiveSessionViewMode]);
+
+  useEffect(() => {
+    setSessionViewMode(CoworkSessionViewMode.Chat);
+  }, [sessionId]);
+
+  useEffect(() => {
+    const syncDeveloperModeSetting = () => {
+      const enabled = Boolean(configService.getConfig().developerModeEnabled);
+      setDeveloperModeEnabled(enabled);
+      if (!enabled) {
+        setSessionViewMode(CoworkSessionViewMode.Chat);
+        setHasActivatedObservabilityView(false);
+      }
+    };
+    window.addEventListener(ConfigServiceEvent.Updated, syncDeveloperModeSetting);
+    return () => {
+      window.removeEventListener(ConfigServiceEvent.Updated, syncDeveloperModeSetting);
+    };
+  }, []);
 
   const getAutoPreviewHandledTurnIds = useCallback((targetSessionId: string): Set<string> => {
     let handled = autoPreviewHandledTurnIdsRef.current[targetSessionId];
@@ -6091,6 +6150,11 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     loadMessagePage: loadConversationSearchMessagePage,
   });
   conversationSearchViewportLockedRef.current = isConversationSearchOpen;
+  useEffect(() => {
+    if (isConversationSearchOpen || exportImageProgress) {
+      setSessionViewMode(CoworkSessionViewMode.Chat);
+    }
+  }, [exportImageProgress, isConversationSearchOpen]);
   const activeConversationSearchMatchKey = activeConversationSearchMatch?.key ?? null;
   const activeConversationSearchMessageId = activeConversationSearchMatch?.messageId ?? null;
   const activeConversationSearchAbsoluteIndex = activeConversationSearchMatch?.absoluteMessageIndex ?? -1;
@@ -6652,7 +6716,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
 
     const turnMessageIds = getTurnMessageIds(pendingTurn);
     const turnArtifacts = rawSessionArtifacts.filter(
-      artifact => turnMessageIds.has(artifact.messageId) && PREVIEWABLE_ARTIFACT_TYPES.has(artifact.type),
+      artifact => turnMessageIds.has(artifact.messageId) && isConversationPreview(artifact),
     );
     const artifact = selectAutoPreviewArtifact(
       turnArtifacts,
@@ -7014,7 +7078,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       const assistantRailMessageId = getAssistantRailMessageId(turn);
 
       const turnArtifacts = rawSessionArtifacts.filter(
-        a => turnMessageIds.has(a.messageId) && PREVIEWABLE_ARTIFACT_TYPES.has(a.type)
+        a => turnMessageIds.has(a.messageId) && isConversationPreview(a)
       );
       // Subagents spawned in this turn that are still working keep the
       // turn's process unfolded until they finish.
@@ -7051,6 +7115,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 />
               ) : <UserMessageItem
                 message={turn.userMessage}
+                isSessionOpeningMessage={currentSession.messagesOffset === 0 && index === 0}
                 delivery={(outcome || phase) && <DshMessageDelivery outcome={outcome} phase={phase} onCancel={onStop}
                   onRetry={canAct ? () => void coworkService.continueSession({
                     sessionId: currentSession.id, retryMessageId: turn.userMessage!.id, prompt: turn.userMessage!.content,
@@ -7220,7 +7285,38 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                   </h1>
                 </div>
                 {!isArtifactPanelExpanded && (
-                  <div className={`ml-auto flex shrink-0 items-center ${isArtifactPanelVisible ? 'pr-2' : 'pr-1'}`}>
+                  <div className={`ml-auto flex shrink-0 items-center gap-2 ${isArtifactPanelVisible ? 'pr-2' : 'pr-1'}`}>
+                    {developerModeEnabled && dshSessionId && (
+                      <div
+                        role="tablist"
+                        aria-label={i18nService.t('coworkSessionViewSwitcherAriaLabel')}
+                        className="non-draggable inline-flex h-7 shrink-0 items-center rounded-lg border border-border/70 bg-surface-raised/80 p-0.5"
+                      >
+                        {([
+                          { mode: CoworkSessionViewMode.Chat, label: i18nService.t('coworkSessionViewChat') },
+                          { mode: CoworkSessionViewMode.Trajectory, label: i18nService.t('coworkSessionViewTrajectory') },
+                          { mode: CoworkSessionViewMode.Stats, label: i18nService.t('coworkSessionViewStats') },
+                        ] as const).map(({ mode, label }) => {
+                          const isActive = effectiveSessionViewMode === mode;
+                          return (
+                            <button
+                              key={mode}
+                              type="button"
+                              role="tab"
+                              aria-selected={isActive}
+                              onClick={() => setSessionViewMode(mode)}
+                              className={`inline-flex h-6 items-center justify-center rounded-md px-2 text-xs font-medium transition-colors ${
+                                isActive
+                                  ? 'bg-background text-foreground shadow-subtle'
+                                  : 'text-secondary hover:text-foreground'
+                              }`}
+                            >
+                              {label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                     <SessionContextPopover
                       sessionId={currentSession.id}
                       agent={sessionContextAgent}
@@ -7678,8 +7774,30 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         className="relative flex-1 flex flex-col h-full min-w-0"
         style={{ minWidth: isArtifactPanelExpanded ? 0 : COWORK_DETAIL_MIN_WIDTH }}
       >
+      {!remoteManaged && !currentSession.historyRecoveryToken && <WecomRecoveryNotice key={currentSession.id}
+        sessionId={currentSession.id} taskBusy={isSessionBusy} onContinue={handlePromptSubmit} />}
+      {currentSession.historyRecoveryToken && (
+        <div className="flex flex-wrap items-center gap-3 px-4 py-2 text-sm text-secondary">
+          <span>{i18nService.t('coworkHistoryRecoveryNotice')}</span>
+          <button type="button" className="text-primary underline" onClick={() => {
+            if (currentSession.historyRecoveryToken) void coworkService.createFromHistory(currentSession.id, currentSession.historyRecoveryToken);
+          }}>{i18nService.t('coworkHistoryRecoveryButton')}</button>
+        </div>
+      )}
       <div className="relative z-10 flex-1 min-h-0">
-        {isLoadingMoreMessages && (
+        {developerModeEnabled && dshSessionId && hasActivatedObservabilityView && (
+          <DshSessionObservabilityView
+            dshSessionId={dshSessionId}
+            view={
+              effectiveSessionViewMode === CoworkSessionViewMode.Chat
+                ? lastObservabilityView
+                : effectiveSessionViewMode
+            }
+            visible={effectiveSessionViewMode !== CoworkSessionViewMode.Chat}
+            onReturnToChat={() => setSessionViewMode(CoworkSessionViewMode.Chat)}
+          />
+        )}
+        {isLoadingMoreMessages && effectiveSessionViewMode === CoworkSessionViewMode.Chat && (
           <div className="pointer-events-none absolute inset-x-0 top-0 z-10 py-2 text-center text-xs text-secondary" role="status">
             <span className="rounded-full bg-background px-3 py-1">{i18nService.t('loading')}</span>
           </div>
@@ -7689,7 +7807,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
           onScroll={handleMessagesScroll}
           onWheel={handleMessagesWheel}
           onMouseUp={handleAssistantTextSelection}
-          className={`relative h-full min-h-0 overflow-y-auto pt-3${exportImageProgress ? ' cowork-export-capturing' : ''}`}
+          className={`relative h-full min-h-0 overflow-y-auto pt-3${exportImageProgress ? ' cowork-export-capturing' : ''}${effectiveSessionViewMode !== CoworkSessionViewMode.Chat ? ' hidden' : ''}`}
           style={{ scrollbarGutter: 'stable both-edges' }}
         >
           {selectedTextAction && !exportImageProgress && (
@@ -7729,7 +7847,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         </div>
 
         {/* Turn Navigation Rail — to the left of scrollbar */}
-        {shouldShowTurnNavigationRail && !exportImageProgress && (
+        {shouldShowTurnNavigationRail && !exportImageProgress && effectiveSessionViewMode === CoworkSessionViewMode.Chat && (
           <ConversationTurnRail
             sessionId={sessionId}
             railItems={railItems}
@@ -7738,7 +7856,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
             onNavigateToRailItem={navigateToRailItem}
           />
         )}
-        {!exportImageProgress && (
+        {!exportImageProgress && effectiveSessionViewMode === CoworkSessionViewMode.Chat && (
           <div className="pointer-events-none absolute bottom-3 left-0 right-0 z-20 flex items-center justify-center gap-2 px-3">
             {shouldShowScrollToBottom && (
               <button
@@ -7767,6 +7885,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 isStreaming={isStreaming}
                 visible={isLiveTelemetryVisible}
                 onToggleVisible={handleToggleLiveTelemetryVisible}
+                onOpenStats={developerModeEnabled && dshSessionId
+                  ? () => setSessionViewMode(CoworkSessionViewMode.Stats)
+                  : undefined}
               />
             )}
           </div>

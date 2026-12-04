@@ -8,11 +8,16 @@ export const DSH_CHANNELS_BUNDLE_NAME = '@lobsterai/dsh-channels';
 export const DSH_BASE_BUNDLE_NAME = '@deepseek-ai/dsh-base';
 export const DSH_WEB_APP_BUNDLE_NAME = '@deepseek-ai/dsh-web-app';
 export const DSH_OPS_ROUTE_PATH = '/api/lobsterai/ops';
+export const DSH_CHANNELS_READY_EVENT = 'channelsReady';
 export const DSH_POPO_PAIRING_EVENT = 'popoPairing';
 export const DSH_CHANNELS_ROUTE_PATH = '/api/lobsterai/channels';
 export const DSH_SESSION_ID_PREFIX = 'dsh:';
 export const DSH_QUESTION_REQUEST_ID_PREFIX = 'dsh-question:';
-export const DSH_APPROVAL_REQUEST_ID_PREFIX = 'dsh-approval:';
+// Remote approval IDs must match the v1 wire identifier alphabet.
+export const DSH_APPROVAL_REQUEST_ID_PREFIX = 'dsh-approval-';
+export function isDshApprovalRequestId(id: string): boolean {
+  return id.startsWith(DSH_APPROVAL_REQUEST_ID_PREFIX) || id.startsWith('dsh-approval:');
+}
 export const DSH_SKILL_INSTALL_TOOL = 'lobster_skill_install';
 export const DshSkillInstallAction = { Inspect: 'inspect', Install: 'install' } as const;
 export const DSH_AGENT_RULES_TOOL = 'lobster_agent_rules' as const;
@@ -128,6 +133,16 @@ export const DshOpsAction = {
   SyncMemoryPolicy: 'syncMemoryPolicy',
   SyncAgents: 'syncAgents',
   SyncSubagentBindings: 'syncSubagentBindings',
+  InspectDecisionReceipt: 'inspectDecisionReceipt',
+  ApplyModelOperation: 'applyModelOperation',
+  InspectModelOperation: 'inspectModelOperation',
+  InspectRemoteTurn: 'inspectRemoteTurn',
+  RepairInterruptedRemoteTurn: 'repairInterruptedRemoteTurn',
+  CancelRemoteTurn: 'cancelRemoteTurn',
+  CancelDesktopTurn: 'cancelDesktopTurn',
+  CancelBoundDesktopTurn: 'cancelBoundDesktopTurn',
+  InspectBoundDesktopTurn: 'inspectBoundDesktopTurn',
+  InspectDesktopTurn: 'inspectDesktopTurn',
   BindSessionContext: 'bindSessionContext',
   DeleteSessionFiles: 'deleteSessionFiles',
   SyncHostTools: 'syncHostTools',

@@ -74,14 +74,20 @@ afterEach(() => {
   fs.rmSync(fixture.root, { recursive: true, force: true });
 });
 
-test('the shipped bundle contains only the 9 always-enabled core skills and no retired or migrated vertical skills', () => {
+test('ships always-enabled core skills and opt-in connector skills and excludes retired skills', () => {
   const root = path.resolve(__dirname, '../../../SKILLs');
   const config = JSON.parse(fs.readFileSync(path.join(root, 'skills.config.json'), 'utf8'));
   const expectedCoreIds = Object.values(CoreSkillId).sort();
-  expect(Object.keys(config.defaults).sort()).toEqual(expectedCoreIds);
+  const connectorIds = ['baidu-drive', 'connector-dingtalk', 'connector-feishu', 'connector-github', 'connector-wecom', 'pkulaw'];
+  expect(Object.keys(config.defaults).sort()).toEqual([...expectedCoreIds, ...connectorIds].sort());
 
   for (const id of expectedCoreIds) {
     expect(config.defaults[id]).toMatchObject({ enabled: true, alwaysEnabled: true });
+    expect(fs.existsSync(path.join(root, id, 'SKILL.md'))).toBe(true);
+  }
+  for (const id of connectorIds) {
+    expect(config.defaults[id].enabled).toBe(false);
+    expect(config.defaults[id].alwaysEnabled ?? false).toBe(false);
     expect(fs.existsSync(path.join(root, id, 'SKILL.md'))).toBe(true);
   }
   for (const id of RETIRED_BUNDLED_SKILL_IDS) {
@@ -93,6 +99,25 @@ test('the shipped bundle contains only the 9 always-enabled core skills and no r
     expect(config.defaults).not.toHaveProperty(movedId);
     expect(fs.existsSync(path.join(root, movedId, 'SKILL.md'))).toBe(false);
   }
+});
+
+test('an installed CLI connector can be paused and resumed until explicitly disconnected', () => {
+  const id = 'connector-feishu';
+  writeSkill(bundledRoot, id);
+  writeConfig(bundledRoot, { [id]: { enabled: false } });
+  const readConnector = () => manager.listSkills().find(skill => skill.id === id);
+  expect(readConnector()).toMatchObject({ enabled: false, connectorInstalled: false });
+
+  // Users who connected before the switch existed have only an enabled flag.
+  kvStore.set('skills_state', { [id]: { enabled: true } });
+  manager.setSkillEnabled(id, false);
+  expect(readConnector()).toMatchObject({ enabled: false, connectorInstalled: true });
+  manager.setSkillEnabled(id, true);
+  expect(readConnector()).toMatchObject({ enabled: true, connectorInstalled: true });
+  manager.setSkillsEnabledBatch([id], false);
+  expect(readConnector()).toMatchObject({ enabled: false, connectorInstalled: true });
+  manager.setSkillEnabled(id, false, true);
+  expect(readConnector()).toMatchObject({ enabled: false, connectorInstalled: false });
 });
 
 test('a fresh install loads bundled core skills read-only without copying them into userData/SKILLs', () => {

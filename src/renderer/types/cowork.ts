@@ -1,4 +1,5 @@
 import type { UsageContext } from '../../shared/analytics/usage';
+import type { ApprovalState } from '../../shared/cowork/approval';
 import type { CoworkBrowserAnnotationMessageBatch } from '../../shared/cowork/browserAnnotations';
 import type {
   CoworkContextUsageFailureReason,
@@ -19,6 +20,7 @@ import type {
   CoworkImageAttachmentPayload,
   CoworkImageAttachmentPreview,
 } from '../../shared/cowork/imageAttachments';
+import type { CoworkLocalInput } from '../../shared/cowork/inputAttachments';
 import type {
   CoworkLlmTrace,
   CoworkTurnUsage,
@@ -114,6 +116,8 @@ export interface CoworkMessageMetadata {
   isGenerating?: boolean;
   liveEditDiff?: CoworkLiveEditDiff;
   skillIds?: string[];
+  /** null records an explicit selection; older messages may omit the source. */
+  exampleConnectorId?: string | null;
   kitIds?: string[];
   kitReferences?: KitReference[];
   resolvedKitCapabilities?: ResolvedKitCapabilities;
@@ -214,6 +218,7 @@ export interface CoworkMessage {
 
 // Cowork session
 export interface CoworkSession {
+  historyRecoveryToken?: string;
   id: string;
   title: string;
   claudeSessionId: string | null;
@@ -383,6 +388,9 @@ export type CoworkMemoryStats = SharedCoworkMemoryStats;
 
 // Cowork pending permission request
 export interface CoworkPermissionRequest {
+  approval?: ApprovalState;
+  submissionState?: 'submitting' | 'unknown';
+  submissionError?: string;
   sessionId: string;
   toolName: string;
   toolInput: Record<string, unknown>;
@@ -463,12 +471,14 @@ export interface SubagentSessionSummary {
 
 // Start session options
 export interface CoworkStartOptions {
+  localInput?: CoworkLocalInput;
   analytics?: UsageContext;
   prompt: string;
   cwd?: string;
   systemPrompt?: string;
   title?: string;
   activeSkillIds?: string[];
+  exampleConnectorId?: string;
   inheritedSkillIds?: string[];
   runtimeSkillIds?: string[];
   kitIds?: string[];
@@ -489,6 +499,7 @@ export interface CoworkStartOptions {
 
 // Continue session options
 export interface CoworkContinueOptions {
+  localInput?: CoworkLocalInput;
   retryMessageId?: string;
   analytics?: UsageContext;
   sessionId: string;

@@ -15,6 +15,7 @@ interface MainWindowLoadRecoveryLogger {
 
 interface CreateDevelopmentMainWindowLoadRecoveryOptions {
   isTargetAvailable: () => boolean;
+  isWaitingForResponse: () => boolean;
   loadDevelopmentUrl: () => Promise<void>;
   loadErrorPage: () => Promise<void>;
   logger?: MainWindowLoadRecoveryLogger;
@@ -124,9 +125,20 @@ export function createDevelopmentMainWindowLoadRecovery(
       if (!canUseTarget() || finished || fallbackPageStarted || attempt !== currentAttempt) {
         return;
       }
+      // Retry an unanswered first request once. Once the document has arrived,
+      // give Vite the full cold-start interval to transform its modules.
+      if (attempt === 1 && attempt < maxLoadAttempts && options.isWaitingForResponse()) {
+        logger.warn(`[Main] no development page response after ${slowLoadWarningMs}ms; retrying initial navigation`);
+        navigate();
+        return;
+      }
       logger.warn(
-        `[Main] development window is still loading after ${slowLoadWarningMs}ms; waiting without reloading`,
+        `[Main] development window is still loading after ${slowLoadWarningMs}ms; allowing one more interval for a cold start`,
       );
+      slowLoadTimer = setTimeout(() => {
+        slowLoadTimer = null;
+        handleAttemptFailure(attempt, { cause: undefined, errorDescription: 'Initial navigation stalled before first paint' });
+      }, slowLoadWarningMs);
     }, slowLoadWarningMs);
   };
 
@@ -166,13 +178,12 @@ export function createDevelopmentMainWindowLoadRecovery(
       return;
     }
 
-    handledFailureAttempt = attempt;
-    clearSlowLoadTimer();
-
     if (failure.errorCode === MainWindowLoadErrorCode.Aborted) {
       logger.debug('[Main] development window navigation was aborted; waiting for the active navigation');
       return;
     }
+    handledFailureAttempt = attempt;
+    clearSlowLoadTimer();
 
     const code = failure.errorCode === undefined ? '' : ` ${failure.errorCode}`;
     const url = failure.validatedUrl ? ` (${failure.validatedUrl})` : '';

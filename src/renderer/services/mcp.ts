@@ -1,9 +1,11 @@
 import { type McpOAuthActionResult, McpOAuthErrorCode, type McpOAuthState } from '../../shared/mcp/auth';
+import { McpIpcChannel, McpToolStatus } from '../../shared/mcp/constants';
 import {
   McpToolDiscoveryErrorCode,
   type McpToolDiscoveryRequest,
   type McpToolDiscoveryResult,
 } from '../../shared/mcp/toolDiscovery';
+import { selectMarketplaceRegistry } from '../data/mcpRegistry';
 import { McpMarketplaceCategoryInfo, McpRegistryEntry, McpServerConfig, McpServerFormData } from '../types/mcp';
 import { isTestModeEnabled } from './endpoints';
 import { LogReporterAction, reportYdAnalyzer } from './logReporter';
@@ -12,7 +14,7 @@ import {
   shouldCacheMcpMarketplaceResult,
   writeMcpMarketplaceCache,
 } from './mcpMarketplaceCache';
-import { convertMarketplaceToRegistry } from './mcpMarketplaceInstall';
+import { readOptionalMcpStatus } from './mcpStatus';
 
 function getMcpAnalyticsSource(server: McpServerConfig): string {
   if (server.isBuiltIn) return 'built_in';
@@ -74,7 +76,29 @@ class McpService {
     }
   }
 
-  /** Connects to the server described by the form and lists its tools. */
+  async getToolStatus(id: string): Promise<McpToolStatus> {
+    try {
+      const api = window.electron.mcp;
+      const status = await readOptionalMcpStatus(McpIpcChannel.ToolStatus, () => api.getToolStatus?.(id));
+      if (status !== undefined) return status;
+      const ready = await readOptionalMcpStatus(McpIpcChannel.ToolsReady, () => api.toolsReady?.(id));
+      return ready ? McpToolStatus.Ready : McpToolStatus.Unavailable;
+    } catch {
+      return McpToolStatus.Unavailable;
+    }
+  }
+
+  async waitForToolStatus(id: string, cancelled: () => boolean): Promise<McpToolStatus> {
+    const deadline = Date.now() + 8_000;
+    let status = await this.getToolStatus(id);
+    while (status === McpToolStatus.Connecting && !cancelled() && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 500));
+      if (cancelled()) break;
+      status = await this.getToolStatus(id);
+    }
+    return status;
+  }
+
   async listTools(request: McpToolDiscoveryRequest): Promise<McpToolDiscoveryResult> {
     try {
       return await window.electron.mcp.listTools(request);
@@ -260,7 +284,7 @@ class McpService {
         if (shouldCacheMcpMarketplaceResult(result.source)) {
           writeMcpMarketplaceCache(window.localStorage, requestedTestMode, result.data);
         }
-        const registry = convertMarketplaceToRegistry(result.data.servers);
+        const registry = selectMarketplaceRegistry(result.data.featuredConnectors, requestedTestMode);
         return { registry, categories: result.data.categories };
       }
       return null;
@@ -275,10 +299,11 @@ class McpService {
     registry: McpRegistryEntry[];
     categories: McpMarketplaceCategoryInfo[];
   } | null {
-    const cached = readMcpMarketplaceCache(window.localStorage, isTestModeEnabled());
+    const testMode = isTestModeEnabled();
+    const cached = readMcpMarketplaceCache(window.localStorage, testMode);
     if (!cached) return null;
     return {
-      registry: convertMarketplaceToRegistry(cached.servers),
+      registry: selectMarketplaceRegistry(cached.featuredConnectors, testMode),
       categories: cached.categories,
     };
   }

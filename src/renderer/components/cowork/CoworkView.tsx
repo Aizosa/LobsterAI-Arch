@@ -13,6 +13,7 @@ import {
   buildCoworkImageAttachmentPreviews,
   type CoworkImageAttachmentPreview,
 } from '../../../shared/cowork/imageAttachments';
+import type { CoworkLocalInput } from '../../../shared/cowork/inputAttachments';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import { DEFAULT_DSH_AGENT_PRESET_ID } from '../../../shared/dshEngine/hostConstants';
 import {
@@ -447,6 +448,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     selectedTextSnippets?: CoworkSelectedTextSnippet[],
     browserAnnotations?: CoworkBrowserAnnotationMessageBatch[],
     collaborationMode: CoworkCollaborationModeType = CoworkCollaborationMode.Default,
+    localInput?: CoworkLocalInput,
     titleInput: string = buildSessionTitleInput(prompt),
     stagedAttachments?: CoworkStagedAttachmentInput[],
   ): Promise<boolean | void> => {
@@ -475,6 +477,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     // Prevent duplicate submissions
     if (isStartingRef.current) return false;
     isStartingRef.current = true;
+    const draftExampleConnectorId = store.getState().cowork.draftExampleConnectorIds.__home__;
     const requestId = ++startRequestIdRef.current;
     pendingStartRef.current = { requestId, cancelled: false, cancellationAction: null };
     const isPendingStartCancelled = () => {
@@ -537,6 +540,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         modelPresetId: currentAgentSelectedModel?.presetId,
         thinkingLevel: currentAgentThinkingLevel,
         imageAttachments,
+        localInput,
         stagedAttachments,
         mediaSelection,
         mediaReferences,
@@ -546,6 +550,8 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       const isPlanMode = startPlan.isPlanMode;
       const goalSettingMetadata = buildGoalSettingMessageMetadata(prompt);
       const displayDirectSkillIds = startPlan.displaySkillIds;
+      const exampleConnectorId = draftExampleConnectorId && displayDirectSkillIds.includes(draftExampleConnectorId)
+        ? draftExampleConnectorId : undefined;
       const displayKitIds = startPlan.displayKitIds;
       const effectiveRuntimeSkillIds = startPlan.runtimeSkillIds;
       if (startPlan.suppressedCapabilities) {
@@ -606,7 +612,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
             metadata: (displayDirectSkillIds.length > 0 || displayKitIds.length > 0 || imageAttachmentPreviews?.length || (selectedTextSnippets && selectedTextSnippets.length > 0) || (browserAnnotations && browserAnnotations.length > 0) || goalSettingMetadata)
               ? {
                 ...goalSettingMetadata,
-                ...(displayDirectSkillIds.length > 0 ? { skillIds: displayDirectSkillIds } : {}),
+                ...(displayDirectSkillIds.length > 0 ? { skillIds: displayDirectSkillIds, exampleConnectorId: exampleConnectorId ?? null } : {}),
                 ...(displayKitIds.length > 0 ? {
                   kitIds: displayKitIds,
                   kitReferences,
@@ -647,8 +653,9 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       logCoworkViewModel(
         `creating session with model ${currentAgentSelectedModelRef || 'default'}; agent model is ${currentAgent?.model || 'empty'}; server quota model is ${homeModelUsesServerQuota}`,
       );
-      const { session: startedSession, error: startError } = await coworkService.startSession({
+      const { success, session: startedSession, error: startError } = await coworkService.startSession({
         ...startPlan.options,
+        exampleConnectorId,
         ...(effectiveDshAgentPreset ? { dshAgentPreset: effectiveDshAgentPreset } : {}),
       });
 
@@ -679,6 +686,10 @@ const CoworkView: React.FC<CoworkViewProps> = ({
           `skipped temp session replacement for ${startedSession.id}; `
           + `current=${currentSessionIdRef.current ?? 'none'} temp=${tempSessionId}`,
         );
+      }
+      if (!success) {
+        if (getPendingCancellationAction() === 'delete') await coworkService.deleteSession(startedSession.id);
+        return false;
       }
       if (!startedSession.goal && optimisticGoal !== undefined) {
         const startedGoal = applyOptimisticGoalCommand(prompt, null, startedSession.id, Date.now());
@@ -724,6 +735,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     selectedTextSnippets?: CoworkSelectedTextSnippet[],
     browserAnnotations?: CoworkBrowserAnnotationMessageBatch[],
     collaborationMode: CoworkCollaborationModeType = CoworkCollaborationMode.Default,
+    localInput?: CoworkLocalInput,
     titleInput?: string,
     stagedAttachments?: CoworkStagedAttachmentInput[],
   ) => {
@@ -733,7 +745,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     if (currentSession.id.startsWith(COWORK_TEMP_SESSION_ID_PREFIX)) {
       return handleStartSession(
         prompt, skillPrompt, imageAttachments, mediaReferences,
-        selectedTextSnippets, browserAnnotations, collaborationMode, titleInput,
+        selectedTextSnippets, browserAnnotations, collaborationMode, localInput, titleInput,
         stagedAttachments,
       );
     }
@@ -786,6 +798,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         kitReferences: displayKitIds.length > 0 ? kitReferences : undefined,
         resolvedKitCapabilities: displayKitIds.length > 0 ? resolvedKitCapabilities : undefined,
         imageAttachments,
+        localInput,
         stagedAttachments,
         mediaSelection,
         mediaReferences,

@@ -1,3 +1,7 @@
+import type { OwnershipApi } from '@shared/ownership/types';
+import type { RemoteSettingsApi } from '@shared/remote/constants';
+import type { QuestionDecisionOutcome } from '@shared/remote/questions';
+
 import type { OpenClawSessionPatch } from '../../common/openclawSession';
 import type { GenerateSessionTitleRequest } from '../../common/sessionTitle';
 import type { AccountMenuMoreBridge } from '../../shared/accountMenuMore/constants';
@@ -83,6 +87,7 @@ import type {
   ContextCleanupTargetItem,
   ContextCleanupUndoResult,
 } from '../../shared/contextCleanup/types';
+import type { ApprovalDecisionOutcome, ApprovalState } from '../../shared/cowork/approval';
 import type {
   BrowserAnnotationRect,
   BrowserAnnotationScreenshotRef,
@@ -207,7 +212,8 @@ import type {
   LocalWebService,
 } from '../../shared/localWebServices/constants';
 import type { McpAuthMode, McpOAuthActionResult, McpOAuthStatusResult } from '../../shared/mcp/auth';
-import type { McpManagedConnection, McpMarketplaceSource } from '../../shared/mcp/constants';
+import type { CliConnectProgress, WecomRecoveryState } from '../../shared/mcp/cliConnector';
+import type { McpManagedConnection, McpMarketplaceSource, McpToolStatus } from '../../shared/mcp/constants';
 import type { McpToolDiscoveryRequest, McpToolDiscoveryResult } from '../../shared/mcp/toolDiscovery';
 import type {
   MediaPreference,
@@ -276,6 +282,7 @@ import type {
   SiteUpdateAccessStatusInput,
   SiteUpdateTitleInput,
 } from '../../shared/site/constants';
+import type { SetSkillEnabledRequest } from '../../shared/skills/constants';
 import type { SkinBackdropVisibility } from '../../shared/skin/constants';
 import type {
   SkinApplyResponse,
@@ -312,6 +319,7 @@ interface ShellActionResponse {
 
 // Cowork types for IPC
 interface CoworkSession {
+  historyRecoveryToken?: string;
   id: string;
   title: string;
   claudeSessionId: string | null;
@@ -491,6 +499,7 @@ interface CoworkPermissionRequest {
   toolInput: Record<string, unknown>;
   requestId: string;
   toolUseId?: string | null;
+  approval?: ApprovalState;
 }
 
 type OpenClawEnginePhase = SharedOpenClawEnginePhase;
@@ -651,6 +660,7 @@ interface McpMarketplaceCategory {
 }
 
 interface McpMarketplaceData {
+  featuredConnectors?: McpFeaturedConnector[];
   categories: McpMarketplaceCategory[];
   servers: McpMarketplaceServer[];
 }
@@ -659,7 +669,7 @@ import type { AgentLegacyIdentityCleanupResult } from '@shared/agent';
 import type { Platform } from '@shared/platform';
 
 import type { Agent, PresetAgent } from './agent';
-import type { McpMarketplaceServer } from './mcp';
+import type { McpFeaturedConnector, McpMarketplaceServer } from './mcp';
 
 interface CreditItem {
   type: 'subscription' | 'boost' | 'free' | 'bonus' | 'invitation' | 'campaign';
@@ -785,6 +795,8 @@ interface HtmlShareResult {
 }
 
 interface IElectronAPI {
+  ownership: OwnershipApi;
+  remote: RemoteSettingsApi;
   messageSpeech: MessageSpeechBridge;
   desktopCompanion: DesktopCompanionBridge;
   platform: string;
@@ -796,10 +808,7 @@ interface IElectronAPI {
   };
   skills: {
     list: () => Promise<{ success: boolean; skills?: Skill[]; error?: string }>;
-    setEnabled: (options: {
-      id: string;
-      enabled: boolean;
-    }) => Promise<{ success: boolean; skills?: Skill[]; error?: string }>;
+    setEnabled: (options: SetSkillEnabledRequest) => Promise<{ success: boolean; skills?: Skill[]; error?: string }>;
     delete: (id: string) => Promise<{ success: boolean; skills?: Skill[]; error?: string }>;
     download: (source: string) => Promise<{
       success: boolean;
@@ -882,6 +891,8 @@ interface IElectronAPI {
     retryLaunchResolution: (
       id: string,
     ) => Promise<{ success: boolean; servers?: McpServerConfigIPC[]; error?: string }>;
+    getToolStatus: (id: string) => Promise<McpToolStatus>;
+    toolsReady: (id: string) => Promise<boolean>;
     listTools: (request: McpToolDiscoveryRequest) => Promise<McpToolDiscoveryResult>;
     fetchMarketplace: () => Promise<{
       success: boolean;
@@ -894,7 +905,14 @@ interface IElectronAPI {
       servers?: McpServerConfigIPC[];
       error?: string;
     }>;
+    getWecomRecovery: () => Promise<WecomRecoveryState>;
+    onWecomRecoveryChanged: (callback: () => void) => () => void;
+    connectCli: (id: string, restartInstall?: boolean) => Promise<void>;
+    onCliConnectProgress: (callback: (progress: CliConnectProgress) => void) => () => void;
+    cliAccountConnected: (id: string) => Promise<boolean>;
+    cancelCli: (id: string) => Promise<void>;
     oauthLogin: (id: string) => Promise<McpOAuthActionResult>;
+    manageGitHubRepositories: (id: string) => Promise<void>;
     oauthCancel: (id: string) => Promise<boolean>;
     oauthLogout: (id: string) => Promise<McpOAuthActionResult>;
     oauthStatus: () => Promise<McpOAuthStatusResult>;
@@ -1136,6 +1154,7 @@ interface IElectronAPI {
       systemPrompt?: string;
       title?: string;
       activeSkillIds?: string[];
+      exampleConnectorId?: string;
       inheritedSkillIds?: string[];
       runtimeSkillIds?: string[];
       kitIds?: string[];
@@ -1148,6 +1167,7 @@ interface IElectronAPI {
       modelPresetId?: ModelPresetId;
       dshAgentPreset?: string;
       thinkingLevel?: string;
+      localInput?: import('../../shared/cowork/inputAttachments').CoworkLocalInput;
       imageAttachments?: Array<{ name: string; mimeType: string; base64Data: string; sizeBytes?: number; localPath?: string; previewMimeType?: string; previewBase64Data?: string }>;
       stagedAttachments?: CoworkStagedAttachmentInput[];
       mediaSelection?: MediaSelection;
@@ -1179,6 +1199,7 @@ interface IElectronAPI {
       resolvedKitCapabilities?: ResolvedKitCapabilities;
       selectedTextSnippets?: Array<{ id: string; text: string; sourceMessageId?: string; sourceMessageType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides'; sourceId?: string; sourceType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides'; sourceTitle?: string; sourcePath?: string; artifactId?: string; createdAt: number; startOffset?: number; endOffset?: number }>;
       browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
+      localInput?: import('../../shared/cowork/inputAttachments').CoworkLocalInput;
       imageAttachments?: Array<{ name: string; mimeType: string; base64Data: string; sizeBytes?: number; localPath?: string; previewMimeType?: string; previewBase64Data?: string }>;
       stagedAttachments?: CoworkStagedAttachmentInput[];
       mediaSelection?: MediaSelection;
@@ -1232,7 +1253,7 @@ interface IElectronAPI {
       engineStatus?: OpenClawEngineStatus;
     }>;
     refreshTurnUsage?: (options: { sessionId: string; messageId: string }) => Promise<CoworkTurnUsage | null>;
-    stopSession: (sessionId: string) => Promise<{ success: boolean; error?: string }>;
+    stopSession: (sessionId: string) => Promise<{ success: boolean; pending?: boolean; error?: string }>;
     deleteSession: (sessionId: string) => Promise<{ success: boolean; error?: string }>;
     deleteSessions: (sessionIds: string[]) => Promise<{ success: boolean; error?: string }>;
     setSessionPinned: (options: {
@@ -1246,6 +1267,7 @@ interface IElectronAPI {
       sessionId: string;
       title: string;
     }) => Promise<{ success: boolean; error?: string }>;
+    createFromHistory: (id: string, token: string) => Promise<{ success: boolean; session?: CoworkSession; error?: string }>;
     forkSession: (options: {
       sessionId: string;
       forkedFromMessageId?: string | null;
@@ -1440,10 +1462,14 @@ interface IElectronAPI {
       parentSessionId: string;
       runId: string;
     }) => Promise<{ success: boolean; deleted?: boolean; error?: string }>;
+    listPendingPermissions?: () => Promise<{ success: boolean; items: Array<{ sessionId: string; request: CoworkPermissionRequest }> }>;
     respondToPermission: (options: {
       requestId: string;
       result: CoworkPermissionResult;
-    }) => Promise<{ success: boolean; error?: string }>;
+      submissionId?: string;
+      expectedVersion?: string;
+      operationDigest?: string;
+    }) => Promise<{ success: boolean; outcome?: ApprovalDecisionOutcome | QuestionDecisionOutcome | { kind: 'question_resolved' }; error?: string }>;
     getConfig: () => Promise<{ success: boolean; config?: CoworkConfig; error?: string }>;
     setConfig: (config: CoworkConfigUpdate) => Promise<{ success: boolean; error?: string }>;
     getTempStorageUsage: () => Promise<CoworkTempStorageUsageResult>;
@@ -1537,6 +1563,7 @@ interface IElectronAPI {
     onStreamPermission: (
       callback: (data: { sessionId: string; request: CoworkPermissionRequest }) => void,
     ) => () => void;
+    onStreamPermissionState?: (callback: (data: { sessionId: string; state: ApprovalState }) => void) => () => void;
     onStreamPermissionDismiss: (callback: (data: { requestId: string }) => void) => () => void;
     getPendingQuestions?: () => Promise<CoworkPermissionRequest[]>;
     mediaConfirmation?: (command: import('../../shared/media/confirmation').MediaConfirmationCommand) => Promise<{ success: boolean }>;
@@ -1580,11 +1607,13 @@ interface IElectronAPI {
     ) => Promise<{ success: boolean; isFile?: boolean; isDirectory?: boolean; size?: number; mtimeMs?: number; error?: string }>;
     readTextFile: (
       filePath: string,
+      validateText?: boolean,
     ) => Promise<{
       success: boolean;
       content?: string;
       size?: number;
       readBytes?: number;
+      validUtf8Text?: boolean;
       truncated?: boolean;
       error?: string;
     }>;

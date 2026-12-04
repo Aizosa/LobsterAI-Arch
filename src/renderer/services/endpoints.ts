@@ -24,6 +24,45 @@ export const getFallbackDownloadUrl = () => isTestModeEnabled()
   ? 'https://lobsterai.inner.youdao.com/#/download-list'
   : 'https://lobsterai.youdao.com/#/download-list';
 
+export const MobileAppEntryKind = {
+  OfficialSite: 'official_site',
+  AppDownload: 'app_download',
+} as const;
+
+export interface MobileAppEntry {
+  kind: typeof MobileAppEntryKind[keyof typeof MobileAppEntryKind];
+  url: string;
+}
+
+// Public mobile entry stays independent of the desktop API/test environment.
+const MOBILE_OFFICIAL_SITE_URL = 'https://lobsterai.youdao.com/';
+
+/**
+ * H5 landing page encoded in the "Connect your phone" QR code. The page opens
+ * the mobile app when it is installed and otherwise routes to the matching app
+ * store. Leave empty until the page ships; the QR code then keeps pointing at
+ * the official site. Must be an https URL.
+ */
+const MOBILE_APP_LANDING_URL = '';
+
+export const resolveMobileAppEntry = (landingUrl: string): Readonly<MobileAppEntry> => {
+  const candidate = landingUrl.trim();
+  if (candidate) {
+    try {
+      if (new URL(candidate).protocol === 'https:') {
+        return Object.freeze({ kind: MobileAppEntryKind.AppDownload, url: candidate });
+      }
+    } catch {
+      // Malformed URLs fall back to the official site below.
+    }
+  }
+  return Object.freeze({ kind: MobileAppEntryKind.OfficialSite, url: MOBILE_OFFICIAL_SITE_URL });
+};
+
+const MOBILE_APP_ENTRY = resolveMobileAppEntry(MOBILE_APP_LANDING_URL);
+
+export const getMobileAppEntry = (): Readonly<MobileAppEntry> => MOBILE_APP_ENTRY;
+
 // Skill 商店
 export const getSkillStoreUrl = () => isTestModeEnabled()
   ? 'https://api-overmind.youdao.com/openapi/get/luna/hardware/lobsterai/test/skill-store'

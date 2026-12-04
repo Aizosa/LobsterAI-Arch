@@ -40,6 +40,7 @@ export interface ScheduledTaskDelivery {
   channel?: string;
   to?: string;
   accountId?: string;
+  popoAtUids?: string[];
   bestEffort?: boolean;
 }
 
@@ -57,6 +58,8 @@ export interface TaskState {
 
 export interface ScheduledTask {
   id: string;
+  /** Set by the local store for tasks predating the desktop remote schedule guard. */
+  requiresOriginReview?: boolean;
   name: string;
   description: string;
   enabled: boolean;

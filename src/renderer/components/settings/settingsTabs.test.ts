@@ -39,6 +39,7 @@ describe('settings tab normalization', () => {
   });
 
   test('normalizeSettingsTab redirects undefined and retired tabs to general', () => {
+    expect(normalizeSettingsTab(SettingsTabId.RemoteDevices)).toBe(SettingsTabId.General);
     expect(normalizeSettingsTab(undefined)).toBe(SettingsTabId.General);
     expect(normalizeSettingsTab(SettingsTabId.CoworkAgentEngine)).toBe(SettingsTabId.General);
     expect(normalizeSettingsTab(SettingsTabId.CoworkDreaming)).toBe(SettingsTabId.General);

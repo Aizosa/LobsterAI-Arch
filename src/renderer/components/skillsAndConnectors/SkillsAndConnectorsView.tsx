@@ -22,6 +22,7 @@ import {
 
 interface SkillsAndConnectorsViewProps {
   activeSection: SkillsConnectorsSection;
+  onReturnToTask: (sessionId: string) => Promise<void>;
   onSectionChange: (section: SkillsConnectorsSection) => void;
   isSidebarCollapsed?: boolean;
   onToggleSidebar?: () => void;
@@ -42,6 +43,7 @@ const SECTION_ICONS: Record<SkillsConnectorsSection, React.FC<{ className?: stri
 
 const SkillsAndConnectorsView: React.FC<SkillsAndConnectorsViewProps> = ({
   activeSection,
+  onReturnToTask,
   onSectionChange,
   isSidebarCollapsed,
   onToggleSidebar,
@@ -138,7 +140,7 @@ const SkillsAndConnectorsView: React.FC<SkillsAndConnectorsViewProps> = ({
           {activeSection === SkillsConnectorsSection.Kits ? (
             <KitsManager onTryAsking={onTryAsking} onUseKit={onUseKit} />
           ) : activeSection === SkillsConnectorsSection.Connectors ? (
-            <McpManager />
+            <McpManager onReturnToTask={onReturnToTask} />
           ) : (
             <SkillsManager
               readOnly={skillsReadOnly}

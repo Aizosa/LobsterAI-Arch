@@ -1,8 +1,10 @@
 import { BaseChannelDriver, ReplyPhase, sleepAbortable } from './base-driver.mjs';
 import { formatCardMarkdown } from './card-markdown.mjs';
+import { FeishuFileCaptions } from './feishu-file-captions.mjs';
 import {
   createTimeoutSignal,
   detectImageMime,
+  sniffImageMime,
   fetchBinaryWithLimit,
   downloadFileAttachment,
 } from './media-utils.mjs';
@@ -242,6 +244,7 @@ export class FeishuChannelDriver extends BaseChannelDriver {
     this.ws = null;
     this.fragments = new Map();
     this.threadModes = new Map();
+    this.fileCaptions = new FeishuFileCaptions();
   }
 
   get baseUrl() {
@@ -465,6 +468,7 @@ export class FeishuChannelDriver extends BaseChannelDriver {
       const fileKey = String(parsedContent.file_key || '').trim();
       const fileName = String(parsedContent.file_name || '').trim();
       if (fileKey && messageId) {
+        if (await this.fileCaptions.hasCaption(chatId, senderId, messageId, message.content) || signal?.aborted) return;
         attachments.push(await downloadFileAttachment(fileName,
           () => this.downloadMessageResource(messageId, fileKey, 'file', signal)));
       }
@@ -473,7 +477,11 @@ export class FeishuChannelDriver extends BaseChannelDriver {
     // Resolve media on the quoted message using its own resource namespace.
     const parentId = String(message.parent_id || '').trim();
     if (attachments.length === 0 && parentId) {
-      const parentMsg = await this.fetchMessageById(parentId, signal);
+      const fetchParent = () => this.fetchMessageById(parentId, signal);
+      const hasCaption = msgType === 'text' && !!text;
+      const parentMsg = hasCaption
+        ? await this.fileCaptions.resolveParent(chatId, senderId, parentId, fetchParent)
+        : await fetchParent();
       const parentType = String(parentMsg?.msg_type || '').trim();
       let parentContent = {};
       if (typeof parentMsg?.body?.content === 'string' && parentMsg.body.content.trim()) {
@@ -509,6 +517,7 @@ export class FeishuChannelDriver extends BaseChannelDriver {
         const fileKey = String(parentContent.file_key || '').trim();
         const fileName = String(parentContent.file_name || '').trim();
         if (fileKey) {
+          if (hasCaption) this.fileCaptions.claimFile(chatId, senderId, parentId);
           attachments.push(await downloadFileAttachment(fileName,
             () => this.downloadMessageResource(parentId, fileKey, 'file', signal)));
         }
@@ -689,6 +698,7 @@ export class FeishuChannelDriver extends BaseChannelDriver {
     this.ws = null;
     this.fragments.clear();
     this.threadModes.clear();
+    this.fileCaptions.clear();
   }
 
   useStreamingCard(replyContext) {
@@ -707,8 +717,8 @@ export class FeishuChannelDriver extends BaseChannelDriver {
     const token = await this.getTenantAccessToken();
     const res = await fetch(this.baseUrl + '/open-apis' + path, {
       method,
-      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
-      ...(body ? { body: JSON.stringify(body) } : {}),
+      headers: { authorization: 'Bearer ' + token, ...(body instanceof FormData ? {} : { 'content-type': 'application/json' }) },
+      ...(body ? { body: body instanceof FormData ? body : JSON.stringify(body) } : {}),
       signal: AbortSignal.timeout(API_TIMEOUT_MS),
     });
     const data = await res.json();
@@ -792,6 +802,25 @@ export class FeishuChannelDriver extends BaseChannelDriver {
     } finally {
       await removeTyping;
     }
+  }
+
+  async sendFile({ chatId, file, replyContext }) {
+    const bytes = Buffer.from(file.dataBase64, 'base64');
+    const image = sniffImageMime(bytes);
+    const asImage = Boolean(image && bytes.length < 10 * 1024 * 1024);
+    const form = new FormData();
+    if (asImage) {
+      form.set('image_type', 'message');
+      form.set('image', new Blob([bytes], { type: image.mimeType }), file.name);
+    } else {
+      form.set('file_type', 'stream');
+      form.set('file_name', file.name);
+      form.set('file', new Blob([bytes]), file.name);
+    }
+    const uploaded = await this.callApi(asImage ? '/im/v1/images' : '/im/v1/files', 'POST', form);
+    const key = asImage ? 'image_key' : 'file_key';
+    if (!uploaded?.[key]) throw new Error('Feishu upload did not return ' + key);
+    return this.postMessage(chatId, replyContext, asImage ? 'image' : 'file', { [key]: uploaded[key] });
   }
 
   async sendMessage({ chatId, text, replyContext }) {

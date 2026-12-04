@@ -8,9 +8,18 @@ export const McpIpcChannel = {
   SetEnabledByRegistryId: 'mcp:setEnabledByRegistryId',
   RetryLaunchResolution: 'mcp:retryLaunchResolution',
   ListTools: 'mcp:listTools',
+  ToolsReady: 'mcp:toolsReady',
+  ToolStatus: 'mcp:toolStatus',
   FetchMarketplace: 'mcp:fetchMarketplace',
   ConnectQichacha: 'mcp:qichachaConnect',
+  ConnectCli: 'mcp:connectCli',
+  CliConnectProgress: 'mcp:cliConnectProgress',
+  WecomRecovery: 'mcp:wecomRecovery',
+  WecomRecoveryChanged: 'mcp:wecomRecoveryChanged',
+  CliAccountConnected: 'mcp:cliAccountConnected',
+  CancelCli: 'mcp:cancelCli',
   OAuthLogin: 'mcp:oauthLogin',
+  ManageGitHubRepositories: 'mcp:manageGitHubRepositories',
   OAuthCancel: 'mcp:oauthCancel',
   OAuthLogout: 'mcp:oauthLogout',
   OAuthStatus: 'mcp:oauthStatus',
@@ -18,8 +27,15 @@ export const McpIpcChannel = {
 } as const;
 export type McpIpcChannel = typeof McpIpcChannel[keyof typeof McpIpcChannel];
 
-export const McpManagedProvider = { Qichacha: 'qichacha', NeteaseMail: 'netease-mail' } as const;
+export const McpManagedProvider = { Qichacha: 'qichacha', NeteaseMail: 'netease-mail', Pkulaw: 'pkulaw' } as const;
 export type McpManagedProvider = typeof McpManagedProvider[keyof typeof McpManagedProvider];
+// The six services included in the built-in Qichacha connector.
+export const QICHACHA_SERVICES = ['company', 'risk', 'ipr', 'operation', 'executive', 'history'] as const;
+
+export function getQichachaServiceUrl(service: typeof QICHACHA_SERVICES[number]): string {
+  return 'https://agent.qcc.com/mcp/' + service + '/stream';
+}
+
 export const McpManagedConnection = {
   Connecting: 'connecting',
   Connected: 'connected',
@@ -31,6 +47,14 @@ export const McpMarketplaceSource = {
   LocalFile: 'local-file',
 } as const;
 export type McpMarketplaceSource = typeof McpMarketplaceSource[keyof typeof McpMarketplaceSource];
+
+export const McpToolStatus = {
+  Ready: 'ready',
+  Connecting: 'connecting',
+  RequiresAuthorization: 'requires-authorization',
+  Unavailable: 'unavailable',
+} as const;
+export type McpToolStatus = typeof McpToolStatus[keyof typeof McpToolStatus];
 
 export const MCP_PACKAGES_DIR_NAME = 'mcp-packages';
 

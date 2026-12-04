@@ -1,5 +1,6 @@
 import { createSlice, PayloadAction } from '@reduxjs/toolkit';
 
+import type { ApprovalState } from '../../../shared/cowork/approval';
 import type { CoworkBrowserAnnotationBatch } from '../../../shared/cowork/browserAnnotations';
 import {
   COWORK_BTW_EPHEMERAL_THREAD_LIMIT,
@@ -41,6 +42,7 @@ import {
   type CoworkSessionSummary,
 } from '../../types/cowork';
 import type { MediaGenerationSelection, MediaModel } from '../../types/mediaGeneration';
+import { resetAccountSessionData } from '../accountSessionBoundary';
 import { removeSessionFromState, removeSessionsFromState } from './coworkDeleteState';
 
 export interface DraftAttachment {
@@ -93,6 +95,8 @@ interface CoworkState {
   draftKitIds: Record<string, string[]>;
   /** Keyed by draftKey, stores active skill IDs per draft so they survive view switches */
   draftSkillIds: Record<string, string[]>;
+  /** Connector supplied by an example, already implied by the draft text. */
+  draftExampleConnectorIds: Record<string, string>;
   /** Expert-provided selections are availability, not a manual override of media defaults. */
   draftInheritedSkillIds: Record<string, string[]>;
   /** Keyed by draftKey, stores the active collaboration mode for the draft/session. */
@@ -124,6 +128,7 @@ interface CoworkState {
   remoteManaged: boolean;
   isRepairingOpenClaw: boolean;
   pendingPermissions: CoworkPermissionRequest[];
+  permissionStates: Record<string, ApprovalState>;
   config: CoworkConfig;
   /** Media generation models fetched from server */
   mediaModels: { image: MediaModel[]; video: MediaModel[] };
@@ -132,6 +137,27 @@ interface CoworkState {
   /** Media generation mode selection per draft key */
   mediaSelection: Record<string, MediaGenerationSelection>;
   pendingMediaStatusUpdates: Record<string, Array<{ toolCallId: string; details: Record<string, unknown> }>>;
+}
+
+// State can arrive before its modal request or after a local IPC reply. Keep the
+// versioned terminal entry so a delayed pending request cannot reopen a dialog.
+function mergePermissionState(state: CoworkState, incoming: ApprovalState): void {
+  if (!/^[1-9]\d*$/u.test(incoming.approvalVersion)) return;
+  const previous = state.permissionStates[incoming.requestId];
+  if (previous && (previous.sessionId !== incoming.sessionId || previous.runId !== incoming.runId
+    || BigInt(previous.approvalVersion) >= BigInt(incoming.approvalVersion)
+    || previous.status !== 'pending' && previous.status !== incoming.status)) return;
+  state.permissionStates[incoming.requestId] = incoming;
+  if (incoming.status !== 'pending') {
+    state.pendingPermissions = state.pendingPermissions.filter(item => item.requestId !== incoming.requestId);
+    return;
+  }
+  const item = state.pendingPermissions.find(item => item.requestId === incoming.requestId);
+  if (item && item.sessionId === incoming.sessionId) {
+    item.approval = incoming;
+    item.submissionState = undefined;
+    item.submissionError = undefined;
+  }
 }
 
 const initialState: CoworkState = {
@@ -146,6 +172,7 @@ const initialState: CoworkState = {
   draftBrowserAnnotationBatches: {},
   draftKitIds: {},
   draftSkillIds: {},
+  draftExampleConnectorIds: {},
   draftInheritedSkillIds: {},
   draftCollaborationModes: {},
   planConfirmations: {},
@@ -167,6 +194,7 @@ const initialState: CoworkState = {
   remoteManaged: false,
   isRepairingOpenClaw: false,
   pendingPermissions: [],
+  permissionStates: {},
   config: {
     workingDirectory: '',
     systemPrompt: '',
@@ -753,6 +781,11 @@ const coworkSlice = createSlice({
       // transition: stream handlers re-dispatch 'running' on every event, and
       // those no-op writes must not make concurrent runs fight over the top.
       const sessionIndex = state.sessions.findIndex(s => s.id === sessionId);
+      const previousStatus = sessionIndex !== -1
+        ? state.sessions[sessionIndex].status
+        : state.currentSession?.id === sessionId
+          ? state.currentSession.status
+          : undefined;
       if (sessionIndex !== -1) {
         if (state.sessions[sessionIndex].status !== status) {
           state.sessions[sessionIndex].updatedAt = Date.now();
@@ -771,8 +804,10 @@ const coworkSlice = createSlice({
       }
 
       if (status === CoworkSessionStatusValue.Completed) {
-        markSessionUnread(state, sessionId);
-        markCompletedSessionUnread(state, sessionId);
+        if (previousStatus !== CoworkSessionStatusValue.Completed) {
+          markSessionUnread(state, sessionId);
+          markCompletedSessionUnread(state, sessionId);
+        }
       } else {
         clearCompletedSessionUnread(state, sessionId);
       }
@@ -1335,6 +1370,9 @@ const coworkSlice = createSlice({
     },
 
     enqueuePendingPermission(state, action: PayloadAction<CoworkPermissionRequest>) {
+      if (action.payload.approval) mergePermissionState(state, action.payload.approval);
+      const latest = state.permissionStates[action.payload.requestId];
+      if (latest && (latest.status !== 'pending' || latest.sessionId !== action.payload.sessionId)) return;
       const index = state.pendingPermissions.findIndex(
         permission => permission.requestId === action.payload.requestId
       );
@@ -1342,10 +1380,24 @@ const coworkSlice = createSlice({
         const incoming = readMediaConfirmationState(action.payload.toolInput?.mediaConfirmation);
         const existing = readMediaConfirmationState(state.pendingPermissions[index].toolInput?.mediaConfirmation);
         // A reload snapshot must not replace a newer confirmation state.
-        if (incoming && (!existing || incoming.sequence > existing.sequence)) state.pendingPermissions[index] = action.payload;
+        if (incoming && (!existing || incoming.sequence > existing.sequence)) state.pendingPermissions[index] = { ...action.payload, approval: latest ?? action.payload.approval };
         return;
       }
-      state.pendingPermissions.push(action.payload);
+      state.pendingPermissions.push({ ...action.payload, approval: latest ?? action.payload.approval });
+    },
+
+    updatePendingPermissionState(state, action: PayloadAction<ApprovalState>) {
+      mergePermissionState(state, action.payload);
+    },
+
+    setPermissionSubmissionState(state, action: PayloadAction<{
+      requestId: string; phase?: 'submitting' | 'unknown'; error?: string;
+    }>) {
+      const item = state.pendingPermissions.find(item => item.requestId === action.payload.requestId);
+      if (item) {
+        item.submissionState = action.payload.phase;
+        item.submissionError = action.payload.error;
+      }
     },
 
     dequeuePendingPermission(state, action: PayloadAction<{ requestId?: string } | undefined>) {
@@ -1374,6 +1426,7 @@ const coworkSlice = createSlice({
 
     clearPendingPermissions(state) {
       state.pendingPermissions = [];
+      state.permissionStates = {};
     },
 
     setConfig(state, action: PayloadAction<CoworkConfig>) {
@@ -1536,8 +1589,18 @@ const coworkSlice = createSlice({
       }
     },
 
-    setDraftSkillIds(state, action: PayloadAction<{ draftKey: string; skillIds: string[]; inheritedSkillIds?: string[] }>) {
-      const { draftKey, skillIds, inheritedSkillIds } = action.payload;
+    setDraftSkillIds(state, action: PayloadAction<{
+      draftKey: string;
+      skillIds: string[];
+      inheritedSkillIds?: string[];
+      exampleConnectorId?: string;
+    }>) {
+      const { draftKey, skillIds, inheritedSkillIds, exampleConnectorId } = action.payload;
+      if (exampleConnectorId && skillIds.includes(exampleConnectorId)) {
+        state.draftExampleConnectorIds[draftKey] = exampleConnectorId;
+      } else {
+        delete state.draftExampleConnectorIds[draftKey];
+      }
       const inherited = (inheritedSkillIds ?? state.draftInheritedSkillIds[draftKey] ?? [])
         .filter(id => skillIds.includes(id));
       if (inherited.length > 0) {
@@ -1586,6 +1649,9 @@ const coworkSlice = createSlice({
       state.pendingSteers = {};
       state.rejectedSteers = {};
     },
+  },
+  extraReducers: builder => {
+    builder.addCase(resetAccountSessionData, state => ({ ...initialState, config: state.config, isCoworkActive: state.isCoworkActive }));
   },
 });
 
@@ -1651,6 +1717,8 @@ export const {
   updateSessionTitle,
   updateCurrentSessionModelOverride,
   enqueuePendingPermission,
+  updatePendingPermissionState,
+  setPermissionSubmissionState,
   dequeuePendingPermission,
   clearPendingPermissions,
   setConfig,

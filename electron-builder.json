@@ -179,6 +179,10 @@
     },
     "extraResources": [
       {
+        "from": "scripts/support/remote-identity/after-profile-removal.sh",
+        "to": "support/after-profile-removal.sh"
+      },
+      {
         "from": "SKILLs",
         "to": "SKILLs",
         "filter": [
@@ -300,6 +304,10 @@
     "electronLanguages": ["en-US", "zh-CN", "zh-TW"],
     "extraResources": [
       {
+        "from": "resources/connector-cli/windows-hide.cjs",
+        "to": "connector-cli/windows-hide.cjs"
+      },
+      {
         "from": "SKILLs",
         "to": "SKILLs",
         "filter": [
@@ -394,6 +402,7 @@
   "npmRebuild": false,
   "includeSubNodeModules": true,
   "asarUnpack": [
+    "dist-electron/remote*Worker.{js,cjs}",
     "node_modules/@img/**",
     "node_modules/@koromix/**",
     "node_modules/better-sqlite3/**",

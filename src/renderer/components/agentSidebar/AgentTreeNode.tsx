@@ -64,7 +64,7 @@ interface AgentTreeNodeProps {
 
 const ACTION_MENU_VIEWPORT_PADDING = 8;
 const ACTION_MENU_VERTICAL_GAP = 4;
-const ACTION_MENU_HEIGHT = 104;
+const ACTION_MENU_HEIGHT = 168;
 const AGENT_TASKS_TRANSITION_MS = 200;
 
 export const AgentAvatar: React.FC<{

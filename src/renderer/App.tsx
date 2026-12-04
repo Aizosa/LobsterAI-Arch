@@ -1,5 +1,5 @@
 import { ChatBubbleLeftRightIcon } from '@heroicons/react/24/outline';
-import React, { useCallback, useEffect, useMemo,useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useDispatch,useSelector } from 'react-redux';
 
 import { AgentUiEvent } from '../shared/agent/constants';
@@ -17,7 +17,7 @@ import { AuthAccessPolicy } from '../shared/auth/constants';
 import { BrowserPasskeyUiEvent } from '../shared/browserWebAccess/passkeys';
 import { OpenClawQuestion } from '../shared/cowork/openclawQuestion';
 import { DesktopCompanionMainPage } from '../shared/desktopCompanion/constants';
-import { ENABLE_EXPERT_PLAZA_UI } from '../shared/featureFlags';
+import { ENABLE_EXPERT_PLAZA_UI, ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC } from '../shared/featureFlags';
 import { FeedbackUiEvent } from '../shared/feedback/constants';
 import { ImageCreation } from '../shared/imageCreation/constants';
 import {
@@ -25,6 +25,8 @@ import {
   LibrarySourceFilter,
 } from '../shared/library/constants';
 import type { LibrarySessionRef } from '../shared/library/types';
+import { isCliConnectorId } from '../shared/mcp/cliConnector';
+import { OwnershipBatchScope } from '../shared/ownership/constants';
 import { ProviderName, ProviderRegistry } from '../shared/providers';
 import { CoreSkillId } from '../shared/skills/constants';
 import { DEFAULT_SIDEBAR_TASK_FILTER, type SidebarTaskFilter } from './components/agentSidebar/taskFilter';
@@ -43,6 +45,7 @@ import CoworkNativeQuestionModal from './components/cowork/CoworkNativeQuestionM
 import CoworkPermissionModal from './components/cowork/CoworkPermissionModal';
 import CoworkQuestionWizard from './components/cowork/CoworkQuestionWizard';
 import EngineFailureOverlay from './components/cowork/EngineFailureOverlay';
+import { DailyCheckInCelebrationHost } from './components/DailyCheckInCelebration';
 import { DshEmbeddedPluginView } from './components/dsh/DshEmbeddedPluginView';
 import { getDshPluginPanelKey } from './components/dsh/pluginViewModel';
 import ExpertPlazaView from './components/experts/ExpertPlazaView';
@@ -51,6 +54,8 @@ import LaunchAdModal from './components/LaunchAdModal';
 import LibraryView from './components/library/LibraryView';
 import FirstRunLoginIntroduction from './components/login/FirstRunLoginIntroduction';
 import { MigrationReportModal } from './components/migration/MigrationReportModal';
+import LegacyHistorySyncModal from './components/ownership/LegacyHistorySyncModal';
+import OwnershipHost from './components/ownership/OwnershipHost';
 import { ScheduledTasksView } from './components/scheduledTasks';
 import Settings, { type SettingsOpenOptions } from './components/Settings';
 import { SettingsTabId } from './components/settings/settingsTabs';
@@ -81,9 +86,10 @@ import WindowsAppTitleBar from './components/window/WindowsAppTitleBar';
 import { defaultConfig, getProviderDisplayName, ShortcutAction } from './config';
 import { selectIsEnterpriseAccount } from './features/enterpriseAccount/selectors';
 import { SkinProvider } from './providers/SkinProvider';
+import { agentService } from './services/agent';
 import { apiService } from './services/api';
 import { applyAppConfigToStore } from './services/appConfigModels';
-import { AppDeepLinkEvent, type AppDeepLinkTarget } from './services/appDeepLink';
+import { AppDeepLinkEvent, type AppDeepLinkTarget, RemoteControlDeepLink } from './services/appDeepLink';
 import { authService } from './services/auth';
 import {
   RendererAuthGateMode,
@@ -111,10 +117,14 @@ import { LogReporterAction, reportYdAnalyzer } from './services/logReporter';
 import { installOfficeAgentBridges } from './services/office/officeFormats';
 import { reportOnboardingAction } from './services/onboardingAnalytics';
 import { resolveOpenWithAttachments } from './services/openWith';
+import { ownershipService } from './services/ownership';
+import { LegacyBatchModalMode, ownershipBatchService } from './services/ownershipBatch';
+import { remoteSettingsService } from './services/remoteSettings';
 import { scheduledTaskService } from './services/scheduledTask';
 import { getMouseButtonHistoryDirection, sessionNavigationService } from './services/sessionNavigation';
 import { isTextEditingSafeShortcut, matchesShortcut } from './services/shortcuts';
 import { themeService } from './services/theme';
+import { watchWecomRecovery } from './services/wecomRecovery';
 import { RootState, store } from './store';
 import {
   selectCurrentSessionId,
@@ -211,6 +221,20 @@ const logAppUpdateRendererLifecycle = (
 };
 
 const App: React.FC = () => {
+  const accountGeneration = useSelector((state: RootState) => state.auth.accountGeneration);
+  const [remoteControlGeneration, setRemoteControlGeneration] = useState<number | null>(null);
+  const [pendingRemoteControl, setPendingRemoteControl] = useState<number | null>(null);
+  const [sidebarBatchMode, setSidebarBatchMode] = useState(false);
+  const handleRemoteControlOpen = useCallback((open: boolean) => {
+    setRemoteControlGeneration(open ? accountGeneration : null);
+  }, [accountGeneration]);
+  useLayoutEffect(() => {
+    setRemoteControlGeneration(null);
+    setPendingRemoteControl(null);
+    remoteSettingsService.invalidate();
+    coworkService.accountChanged();
+  }, [accountGeneration]);
+
   const [showSettings, setShowSettings] = useState(false);
   const [showFeedback, setShowFeedback] = useState(false);
   const [settingsOptions, setSettingsOptions] = useState<SettingsOpenOptions & { requestId: number }>({ requestId: 0 });
@@ -306,6 +330,18 @@ const App: React.FC = () => {
   const isForcedLoginBlocked = authGate.mode === RendererAuthGateMode.ForcedLogin;
   const isAuthGateRestricted = isForcedLoginLoading || isForcedLoginBlocked;
   const shouldShowNewUserOnboarding = authGate.mode === RendererAuthGateMode.LegacyFirstRun;
+  useEffect(() => {
+    if (isInitialized && !isAuthGateRestricted) return watchWecomRecovery(accountGeneration);
+  }, [accountGeneration, isInitialized, isAuthGateRestricted]);
+
+  const loadedAccountGeneration = useRef(accountGeneration);
+  useEffect(() => {
+    if (!isInitialized || isAuthGateRestricted || loadedAccountGeneration.current === accountGeneration) return;
+    loadedAccountGeneration.current = accountGeneration;
+    void Promise.all([agentService.loadAgents(), coworkService.loadSessions()]).catch(error => {
+      console.warn('[App] Failed to load tasks after account change', error);
+    });
+  }, [accountGeneration, isAuthGateRestricted, isInitialized]);
 
   // The agent's Office tools edit the file open in the artifact panel in place.
   useEffect(() => installOfficeAgentBridges(), []);
@@ -716,6 +752,8 @@ const App: React.FC = () => {
   }, [isInitialized, defaultSelectedModel?.id, defaultSelectedModel?.providerKey]);
 
   const handleShowSettings = useCallback((options?: SettingsOpenOptions) => {
+    setRemoteControlGeneration(null);
+    setPendingRemoteControl(null);
     setSettingsOptions((current) => ({
       initialTab: options?.initialTab,
       initialMemoryAgentId: options?.initialMemoryAgentId,
@@ -894,6 +932,11 @@ const App: React.FC = () => {
       if (isAuthGateRestricted) return;
       const target = (event as CustomEvent<AppDeepLinkTarget>).detail;
       if (!target) return;
+      if (target.kind === RemoteControlDeepLink) {
+        if (ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC) setPendingRemoteControl(accountGeneration);
+        return;
+      }
+      setPendingRemoteControl(null);
       if (target.kind === 'view' && target.view === MainView.Experts && !ENABLE_EXPERT_PLAZA_UI) return;
       if (target.kind === 'settings') {
         handleShowSettings({ initialTab: target.tab });
@@ -906,7 +949,7 @@ const App: React.FC = () => {
     };
     window.addEventListener(AppDeepLinkEvent.Navigate, handleDeepLink);
     return () => window.removeEventListener(AppDeepLinkEvent.Navigate, handleDeepLink);
-  }, [handleShowExperts, handleShowLibrary, handleShowSettings, isAuthGateRestricted]);
+  }, [accountGeneration, handleShowExperts, handleShowLibrary, handleShowSettings, isAuthGateRestricted]);
 
   const handleExpertSummon = useCallback((agent: Agent, prompt: string, reference?: PreparedImageExampleReference) => {
     openExpertDraft(agent, prompt);
@@ -1148,8 +1191,27 @@ const App: React.FC = () => {
   }, [showToast, stopUserInitiatedUpdateFlow]);
 
   const handleShowLogin = useCallback(() => {
-    showToast(i18nService.t('featureInDevelopment'));
-  }, [showToast]);
+    setRemoteControlGeneration(null);
+    if (enterpriseConfig?.ui?.login === 'hide') {
+      showToast(i18nService.t('remoteLoginUnavailable'));
+      return;
+    }
+    const generation = store.getState().auth.accountGeneration;
+    const reportFailure = () => {
+      if (generation === store.getState().auth.accountGeneration) showToast(i18nService.t('remoteLoginFailed'));
+    };
+    void authService.login().then(result => { if (!result.success) reportFailure(); }).catch(reportFailure);
+  }, [enterpriseConfig, showToast]);
+
+  const handleOpenOwnershipTask = useCallback(async (sessionId: string) => {
+    const generation = store.getState().auth.accountGeneration;
+    const sequence = ownershipService.getSequence();
+    const isCurrent = () => generation === store.getState().auth.accountGeneration && sequence === ownershipService.getSequence();
+    const session = await coworkService.loadSession(sessionId, { isCurrent });
+    if (!session || !isCurrent()) throw new Error('OWNERSHIP_TASK_UNAVAILABLE');
+    setShowSettings(false);
+    setMainView(MainView.Cowork);
+  }, []);
 
   const runUpdateCheck = useCallback(async (): Promise<boolean> => {
     try {
@@ -1664,7 +1726,8 @@ const App: React.FC = () => {
   useEffect(() => {
     const handler = (e: Event) => {
       if (isAuthGateRestricted) return;
-      const text = (e as CustomEvent<string>).detail;
+      const detail = (e as CustomEvent<string | { text: string; skillId: string }>).detail;
+      const text = typeof detail === 'string' ? detail : detail?.text;
       if (typeof text !== 'string' || !text.trim()) {
         console.warn('[AskAI] ignored navigation request because the prompt was empty.');
         return;
@@ -1691,6 +1754,14 @@ const App: React.FC = () => {
         mode: CoworkCollaborationMode.Default,
       }));
       dispatch(setDraftPrompt({ sessionId: '__home__', draft: text }));
+      if (typeof detail === 'object' && typeof detail.skillId === 'string') {
+        dispatch(setActiveSkillIds([detail.skillId]));
+        dispatch(setDraftSkillIds({
+          draftKey: '__home__',
+          skillIds: [detail.skillId],
+          exampleConnectorId: isCliConnectorId(detail.skillId) ? detail.skillId : undefined,
+        }));
+      }
       dispatch(clearDraftAttachments('__home__'));
       dispatch(clearDraftSelectedTextSnippets('__home__'));
       setShowSettings(false);
@@ -1965,7 +2036,54 @@ const App: React.FC = () => {
     || isPermissionModalOpen
     || isUpdateInteractionBlocked
     || shouldShowNewUserOnboarding
-    || isForcedLoginBlocked;
+    || isAuthGateRestricted;
+  const legacySummarySnapshot = useSyncExternalStore(
+    ownershipBatchService.subscribeSummary,
+    ownershipBatchService.getSummarySnapshot,
+    ownershipBatchService.getSummarySnapshot,
+  );
+  const autoPromptedLegacyKeyRef = useRef<string | null>(null);
+  useEffect(() => ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC ? ownershipBatchService.start() : undefined, []);
+
+  useEffect(() => {
+    if (pendingRemoteControl === null || isOverlayActive || isLaunchAdBlocking || sidebarBatchMode || !isInitialized) return;
+    if (pendingRemoteControl === accountGeneration) {
+      setIsSidebarCollapsed(false);
+      setRemoteControlGeneration(accountGeneration);
+    }
+    setPendingRemoteControl(null);
+  }, [pendingRemoteControl, accountGeneration, isOverlayActive, isLaunchAdBlocking, sidebarBatchMode, isInitialized]);
+
+  useEffect(() => {
+    const summary = legacySummarySnapshot.summary;
+    if (
+      privacyAgreed !== true
+      || isOverlayActive
+      || isLaunchAdBlocking
+      || sidebarBatchMode
+      || !isInitialized
+      || !summary?.shouldPrompt
+      || !summary.account
+    ) {
+      return;
+    }
+    const promptKey = `${summary.account.partition}:${summary.accountGeneration}`;
+    if (autoPromptedLegacyKeyRef.current === promptKey) return;
+    if (ownershipService.getSnapshot() || ownershipBatchService.getPanelSnapshot()) return;
+    autoPromptedLegacyKeyRef.current = promptKey;
+    void ownershipBatchService.openBatch({
+      mode: LegacyBatchModalMode.AutoPrompt,
+      scope: OwnershipBatchScope.AllLegacy,
+    });
+  }, [
+    privacyAgreed,
+    isOverlayActive,
+    isLaunchAdBlocking,
+    sidebarBatchMode,
+    isInitialized,
+    legacySummarySnapshot.summary,
+  ]);
+
   // Downloads stay silent: the badge and sidebar card only appear once the
   // installer is ready or the update needs the user's attention.
   const shouldShowUpdateNotice = shouldShowAppUpdateNotice(appUpdateState);
@@ -2062,6 +2180,7 @@ const App: React.FC = () => {
           {showSettings && (
             <SkinProvider>
               <Settings
+                onShowLogin={handleShowLogin}
                 onClose={handleCloseSettings}
                 initialTab={settingsOptions.initialTab}
                 initialMemoryAgentId={settingsOptions.initialMemoryAgentId}
@@ -2144,6 +2263,10 @@ const App: React.FC = () => {
           onClose={dismissToast}
         />
       )}
+      {ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC && <>
+        <OwnershipHost onOpenTask={handleOpenOwnershipTask} />
+        <LegacyHistorySyncModal />
+      </>}
       <SubscriptionTrialCampaign
         privacyAgreed={privacyAgreed}
         taskCreatedSignal={trialTaskCreatedSignal}
@@ -2157,6 +2280,7 @@ const App: React.FC = () => {
         enabled={privacyAgreed === true && !isEnterpriseAccount}
         deferred={isLaunchAdBlocking}
       />
+      <DailyCheckInCelebrationHost />
       {windowsStandaloneTitleBar}
       <div
         className="relative flex flex-1 min-h-0 overflow-hidden"
@@ -2165,6 +2289,11 @@ const App: React.FC = () => {
         <Sidebar
           onShowLogin={handleShowLogin}
           onShowSettings={handleShowSettings}
+          hideDeviceManagement={enterpriseConfig?.ui?.['settings.remoteDevices'] === 'hide'}
+          remoteControlOpen={remoteControlGeneration === accountGeneration}
+          onRemoteControlOpenChange={handleRemoteControlOpen}
+          onBatchModeChange={setSidebarBatchMode}
+          remoteControlBlocked={isOverlayActive || isLaunchAdBlocking}
           activeView={mainView}
           onShowCowork={handleShowCowork}
           onShowScheduledTasks={handleShowScheduledTasks}
@@ -2199,6 +2328,7 @@ const App: React.FC = () => {
             )}
             {mainView === MainView.Skills || mainView === MainView.Connectors || mainView === MainView.Kits ? (
               <SkillsAndConnectorsView
+                onReturnToTask={handleOpenOwnershipTask}
                 activeSection={mainView === MainView.Connectors ? SkillsConnectorsSection.Connectors : mainView === MainView.Kits ? SkillsConnectorsSection.Kits : SkillsConnectorsSection.Skills}
                 onSectionChange={handleSkillsConnectorsSectionChange}
                 isSidebarCollapsed={isSidebarCollapsed}
@@ -2284,6 +2414,7 @@ const App: React.FC = () => {
       {/* 设置窗口显示在所有主内容之上，但不影响主界面的交互 */}
       {showSettings && (
         <Settings
+          onShowLogin={handleShowLogin}
           onClose={handleCloseSettings}
           onStartAiSkin={handleStartAiSkinFromSettings}
           initialTab={settingsOptions.initialTab}

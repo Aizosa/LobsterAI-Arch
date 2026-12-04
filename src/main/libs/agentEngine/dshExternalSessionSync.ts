@@ -11,6 +11,7 @@
 //
 // Zero Electron imports — directly unit-testable under Node Vitest.
 
+import { AgentId } from '../../../shared/agent/constants';
 import {
   CoworkSessionSource,
   type CoworkSessionStatus,
@@ -21,7 +22,9 @@ import {
   type CoworkImageAttachmentPayload,
 } from '../../../shared/cowork/imageAttachments';
 import { DSH_SESSION_ID_PREFIX } from '../../../shared/dshEngine/hostConstants';
+import { RemoteRunStatus } from '../../../shared/remote/constants';
 import type { CoworkMessage } from '../../coworkStore';
+import { dshSessionTitle } from '../dsh/dshSessionTitle';
 import { record } from '../dsh/dshSubagentHistory';
 import type { DshTypertClient } from '../dsh/dshTypertClient';
 import type { LocalDshSessionBindingStore } from '../dsh/localDshSessionBindingStore';
@@ -42,12 +45,26 @@ import {
   translateDshDurableEvent,
 } from './dshExternalEventTranslator';
 
+type ExternalTurnEnd = Extract<TranslatedDshDurableEvent, { kind: 'turnEnd' }>;
+const terminalSessionStatus = {
+  [RemoteRunStatus.Failed]: CoworkSessionStatusValue.Error,
+  [RemoteRunStatus.Cancelled]: CoworkSessionStatusValue.Idle,
+  [RemoteRunStatus.Succeeded]: CoworkSessionStatusValue.Completed,
+} as const;
+
 const MAX_TRACKED_LOCAL_RPC_IDS_PER_SESSION = 200;
 const EXTERNAL_EVENT_PAGE_LIMIT = 100;
 const MAX_EXTERNAL_HISTORY_PAGES = 10;
 const ON_OPEN_RECONCILE_TIMEOUT_MS = 2_500;
 const PRE_MIGRATION_TIMESTAMP_GRACE_MS = 1_000;
 const MAX_INLINE_IMAGE_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+
+function matchesStoredTitle(session: { title: string; source?: CoworkSessionSource | null }, title: string): boolean {
+  return session.title === title || (
+    (session.source ?? CoworkSessionSource.Desktop) === CoworkSessionSource.Desktop
+    && dshSessionTitle(session.title) === title
+  );
+}
 
 export interface DshExternalSyncCoworkStorePort {
   getSession(
@@ -117,6 +134,10 @@ export interface DshExternalSyncRuntimeBridge {
   emitSessionStatus(sessionId: string, status: CoworkSessionStatus): void;
   emitComplete(sessionId: string, claudeSessionId: string): void;
   emitError(sessionId: string, error: string): void;
+  emitExternalRunTerminated(
+    sessionId: string,
+    status: keyof typeof terminalSessionStatus,
+  ): void;
   notifySessionsChanged(sessionIds: string[]): void;
   registerExternalTurnUsageContext?(params: {
     traceId: string;
@@ -207,7 +228,12 @@ export class DshExternalSessionSync {
   private readonly summaryCache = new Map<string, DshExternalSessionSummaryLike>();
   private readonly passiveFollowers = new Map<string, PassiveFollowState>();
   private readonly inFlightReconciles = new Map<string, Promise<void>>();
+  private readonly pendingRollbackBindings = new Map<Promise<void>, string>();
   private readonly knownLocalRpcIds = new Map<string, Set<string>>();
+  private readonly titleWrites = new Map<string, {
+    tail: Promise<void>;
+    deferred?: { seq: number; title: string };
+  }>();
   private disposed = false;
 
   constructor(deps: DshExternalSessionSyncDeps) {
@@ -255,9 +281,8 @@ export class DshExternalSessionSync {
       if (this.runtimeBridge.isInternalDshSession(dshSessionId)) return;
       const cached = this.summaryCache.get(dshSessionId);
       if (cached && !isEligibleExternalDshSummary(cached)) return;
-      if (cached) {
-        this.summaryCache.set(dshSessionId, { ...cached, running });
-      }
+      const summary = { ...cached, sessionId: dshSessionId, running };
+      this.summaryCache.set(dshSessionId, summary);
       const coworkSessionId = this.resolveCoworkSessionId(dshSessionId);
       if (coworkSessionId && this.runtimeBridge.isLocallyActiveTurn(coworkSessionId)) {
         return;
@@ -265,7 +290,7 @@ export class DshExternalSessionSync {
       if (running) {
         this.ensurePassiveFollow(client, dshSessionId, coworkSessionId);
       } else if (!this.passiveFollowers.has(dshSessionId)) {
-        void this.reconcileDshSession(client, dshSessionId, cached);
+        void this.reconcileDshSession(client, dshSessionId, summary);
       }
     };
 
@@ -334,7 +359,30 @@ export class DshExternalSessionSync {
     this.detachClient();
     this.summaryCache.clear();
     this.inFlightReconciles.clear();
+    this.titleWrites.clear();
     this.knownLocalRpcIds.clear();
+  }
+
+  // DSH announces a fork before returning its generated ID. Wait for the
+  // desktop binding before importing an unbound journal observed in that gap.
+  beginRollbackBinding(sourceDshSessionId: string): () => void {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.pendingRollbackBindings.set(promise, sourceDshSessionId);
+    return () => {
+      this.pendingRollbackBindings.delete(promise);
+      resolve();
+    };
+  }
+
+  private async waitForRollbackBindings(dshSessionId: string, owner: string | null): Promise<void> {
+    while (this.pendingRollbackBindings.size) {
+      const pending: Promise<void>[] = [];
+      for (const [promise, source] of this.pendingRollbackBindings) {
+        if (!owner || source === dshSessionId) pending.push(promise);
+      }
+      if (!pending.length) return;
+      await Promise.all(pending);
+    }
   }
 
   recordLocalRequestId(dshSessionId: string, rpcId: string | null | undefined): void {
@@ -432,6 +480,32 @@ export class DshExternalSessionSync {
     }
   }
 
+  async syncLocalTitle(coworkId: string, nativeId: string, rename: () => Promise<{ seq: number }>): Promise<void> {
+    const previous = this.titleWrites.get(nativeId);
+    const write = async () => {
+      if (this.disposed || this.resolveCoworkSessionId(nativeId) !== coworkId) return;
+      const { seq } = await rename();
+      if (!this.disposed) this.bindingStore.recordTitleSeq(coworkId, nativeId, seq);
+    };
+    // Preserve local edit order even when an earlier RPC is still awaiting its receipt.
+    const tail = (previous?.tail ?? Promise.resolve()).then(write, write);
+    const state = previous ?? { tail };
+    state.tail = tail;
+    this.titleWrites.set(nativeId, state);
+    try {
+      await tail;
+    } finally {
+      if (this.titleWrites.get(nativeId)?.tail === tail) {
+        this.titleWrites.delete(nativeId);
+        const event = state.deferred;
+        // A rejected local write still needs to replay any newer native edit.
+        if (event && this.resolveCoworkSessionId(nativeId) === coworkId) {
+          this.handleTitleProjection(nativeId, event.title, { seq: event.seq, isBaseline: false });
+        }
+      }
+    }
+  }
+
   /**
    * Sync title projection updates from DSH `session/control`.
    * On baseline frames, only fill missing/default titles so user-edited desktop
@@ -440,7 +514,7 @@ export class DshExternalSessionSync {
   handleTitleProjection(
     dshSessionId: string,
     rawTitle: unknown,
-    options: { isBaseline: boolean },
+    options: { isBaseline: boolean; seq?: number },
   ): void {
     if (typeof rawTitle !== 'string') return;
     const title = rawTitle.trim();
@@ -450,7 +524,18 @@ export class DshExternalSessionSync {
     if (!coworkSessionId) return;
     const session = this.coworkStore.getSession(coworkSessionId, 0);
     if (!session) return;
-    if (session.title === title) return;
+    const pending = this.titleWrites.get(sid);
+    if (pending) {
+      if (!options.isBaseline && options.seq !== undefined && options.seq > (pending.deferred?.seq ?? -1)) {
+        pending.deferred = { seq: options.seq, title };
+      }
+      return;
+    }
+    if (options.seq !== undefined && options.seq <= this.bindingStore.getTitleSeq(sid)) return;
+    if (matchesStoredTitle(session, title)) {
+      if (!options.isBaseline && options.seq !== undefined) this.bindingStore.recordTitleSeq(coworkSessionId, sid, options.seq);
+      return;
+    }
     if (options.isBaseline) {
       const defaultTitle = this.getDefaultTitle();
       const isPlaceholderTitle = !session.title.trim() || session.title === defaultTitle;
@@ -459,6 +544,9 @@ export class DshExternalSessionSync {
       }
     }
     this.coworkStore.updateSession(coworkSessionId, { title }, { touchUpdatedAt: false });
+    if (!options.isBaseline && options.seq !== undefined) {
+      this.bindingStore.recordTitleSeq(coworkSessionId, sid, options.seq);
+    }
     this.runtimeBridge.notifySessionsChanged([coworkSessionId]);
   }
 
@@ -545,7 +633,7 @@ export class DshExternalSessionSync {
         // Projection watermark confirms no new durable events exist since last sync.
         const projectedTitle = extractSessionTitleFromSummary(summary);
         if (projectedTitle) {
-          this.handleTitleProjection(summary.sessionId, projectedTitle, { isBaseline: true });
+          this.handleTitleProjection(summary.sessionId, projectedTitle, { isBaseline: true, seq: asOfSeq });
         }
         continue;
       }
@@ -617,7 +705,14 @@ export class DshExternalSessionSync {
     if (rawEvents.length === 0) return;
 
     // Re-check after async RPC in case LobsterAI took over or created the session concurrently.
+    if (this.pendingRollbackBindings.size) await this.waitForRollbackBindings(dshSessionId, coworkSessionId);
+    if (this.client !== client || this.runtimeBridge.isInternalDshSession(dshSessionId)) return;
+    const ownerBeforeFetch = coworkSessionId;
     coworkSessionId = this.resolveCoworkSessionId(dshSessionId);
+    if (ownerBeforeFetch !== coworkSessionId) {
+      // Re-read the new owner's watermark before importing any inherited events.
+      return this.doReconcileDshSession(client, dshSessionId, summary);
+    }
     if (coworkSessionId && this.runtimeBridge.isLocallyActiveTurn(coworkSessionId)) return;
 
     const translatedEvents = rawEvents.map((ev) => translateDshDurableEvent(dshSessionId, ev));
@@ -641,19 +736,20 @@ export class DshExternalSessionSync {
         ? this.coworkStore.getMaxMessageTimestamp?.(coworkSessionId) ?? null
         : null;
 
+    let ingestedMessage = false;
     let ingestedAny = false;
-    let latestTitle: string | null = null;
-    let lastTurnEnd: Extract<TranslatedDshDurableEvent, { kind: 'turnEnd' }> | null = null;
+    let latestTitle: Extract<TranslatedDshDurableEvent, { kind: 'title' }> | null = null;
+    let lastTurnEnd: ExternalTurnEnd | null = null;
 
     for (const item of translatedEvents) {
       if (item.seq <= syncedSeq) continue;
 
       if (item.kind === 'title') {
-        latestTitle = item.title;
+        latestTitle = item;
         continue;
       }
-      if (item.kind === 'turnEnd') {
-        lastTurnEnd = item;
+      if (item.kind === 'turnStart' || item.kind === 'turnEnd') {
+        lastTurnEnd = item.kind === 'turnEnd' ? item : null;
         continue;
       }
       if (item.kind !== 'messages') continue;
@@ -664,6 +760,7 @@ export class DshExternalSessionSync {
         }
         const persisted = await this.persistExternalMessage(client, dshSessionId, coworkSessionId, msg);
         if (persisted) {
+          ingestedMessage = true;
           ingestedAny = true;
           this.runtimeBridge.emitMessage(coworkSessionId, persisted);
         }
@@ -675,22 +772,16 @@ export class DshExternalSessionSync {
     }
 
     if (latestTitle) {
-      const current = this.coworkStore.getSession(coworkSessionId, 0);
-      if (current && current.title !== latestTitle) {
-        this.coworkStore.updateSession(coworkSessionId, { title: latestTitle }, { touchUpdatedAt: false });
-        ingestedAny = true;
-      }
+      this.handleTitleProjection(dshSessionId, latestTitle.title, { isBaseline: false, seq: latestTitle.seq });
     }
 
-    if (lastTurnEnd && !summary?.running) {
-      const nextStatus: CoworkSessionStatus = lastTurnEnd.error
-        ? CoworkSessionStatusValue.Error
-        : lastTurnEnd.aborted
-          ? CoworkSessionStatusValue.Idle
-          : CoworkSessionStatusValue.Completed;
-      this.coworkStore.updateSession(coworkSessionId, { status: nextStatus });
-      this.runtimeBridge.emitSessionStatus(coworkSessionId, nextStatus);
-      if (ingestedAny) {
+    const running = this.summaryCache.get(dshSessionId)?.running ?? summary?.running;
+    if (lastTurnEnd && !running && !this.runtimeBridge.isLocallyActiveTurn(coworkSessionId)) {
+      const current = this.coworkStore.getSession(coworkSessionId, 0);
+      if (ingestedMessage || syncedSeq >= 0 || current?.status === CoworkSessionStatusValue.Running) {
+        this.applyExternalTurnEnd(coworkSessionId, lastTurnEnd);
+      }
+      if (ingestedMessage) {
         this.runtimeBridge.settleExternalTurnUsage?.(coworkSessionId);
       }
     }
@@ -698,6 +789,15 @@ export class DshExternalSessionSync {
     if (ingestedAny) {
       this.runtimeBridge.notifySessionsChanged([coworkSessionId]);
     }
+  }
+
+  private applyExternalTurnEnd(sessionId: string, end: ExternalTurnEnd): void {
+    const runStatus = end.error ? RemoteRunStatus.Failed
+      : end.aborted ? RemoteRunStatus.Cancelled : RemoteRunStatus.Succeeded;
+    const status = terminalSessionStatus[runStatus];
+    this.coworkStore.updateSession(sessionId, { status });
+    this.runtimeBridge.emitSessionStatus(sessionId, status);
+    this.runtimeBridge.emitExternalRunTerminated(sessionId, runStatus);
   }
 
   private async fetchEventsAfterSeq(
@@ -753,7 +853,12 @@ export class DshExternalSessionSync {
     translatedEvents: readonly TranslatedDshDurableEvent[],
   ): string {
     const agents = this.coworkStore.listAgents?.() ?? [];
-    const agentId = resolveAgentIdForExternalCwd(summary?.cwd, agents);
+    const agentId = resolveAgentIdForExternalCwd(
+      summary?.cwd,
+      agents,
+      process.platform,
+      this.getDefaultCwd(AgentId.Main),
+    );
     const cwd = summary?.cwd?.trim() || this.getDefaultCwd(agentId);
     const title = deriveExternalSessionTitle({
       summary,
@@ -1029,6 +1134,11 @@ export class DshExternalSessionSync {
     const { dshSessionId } = state;
     try {
       for await (const frame of stream) {
+        if (this.pendingRollbackBindings.size) {
+          await this.waitForRollbackBindings(dshSessionId, state.coworkSessionId);
+          if (this.runtimeBridge.isInternalDshSession(dshSessionId)) break;
+          state.coworkSessionId = this.resolveCoworkSessionId(dshSessionId);
+        }
         if (state.abortController.signal.aborted || this.disposed) break;
         if (state.coworkSessionId && this.runtimeBridge.isLocallyActiveTurn(state.coworkSessionId)) {
           break;
@@ -1082,7 +1192,10 @@ export class DshExternalSessionSync {
       ...(this.summaryCache.get(state.dshSessionId) ?? { sessionId: state.dshSessionId }),
       ...(headerCwd ? { cwd: headerCwd } : {}),
       running: true,
-      ...(Object.keys(projValues).length > 0 ? { projections: { values: projValues } } : {}),
+      ...(Object.keys(projValues).length > 0 ? { projections: {
+        values: projValues,
+        asOfSeq: typeof projections.asOfSeq === 'number' ? projections.asOfSeq : undefined,
+      } } : {}),
     };
     this.summaryCache.set(state.dshSessionId, mergedSummary);
 
@@ -1112,11 +1225,12 @@ export class DshExternalSessionSync {
 
     let maxSeq = syncedSeq;
     let ingestedAny = false;
+    let latestTitle: Extract<TranslatedDshDurableEvent, { kind: 'title' }> | null = null;
     for (const item of translated) {
       if (item.seq > maxSeq) maxSeq = item.seq;
       if (item.seq <= syncedSeq) continue;
       if (item.kind === 'title') {
-        this.handleTitleProjection(state.dshSessionId, item.title, { isBaseline: false });
+        latestTitle = item;
         continue;
       }
       if (item.kind !== 'messages') continue;
@@ -1134,9 +1248,12 @@ export class DshExternalSessionSync {
     if (maxSeq > syncedSeq) {
       this.bindingStore.advanceSyncedSeq(state.dshSessionId, maxSeq);
     }
+    if (latestTitle) {
+      this.handleTitleProjection(state.dshSessionId, latestTitle.title, { isBaseline: false, seq: latestTitle.seq });
+    }
     const snapshotTitle = extractSessionTitleFromSummary(mergedSummary);
     if (snapshotTitle) {
-      this.handleTitleProjection(state.dshSessionId, snapshotTitle, { isBaseline: true });
+      this.handleTitleProjection(state.dshSessionId, snapshotTitle, { isBaseline: true, seq: mergedSummary.projections?.asOfSeq });
     }
     if (ingestedAny) {
       this.runtimeBridge.notifySessionsChanged([state.coworkSessionId]);
@@ -1236,7 +1353,7 @@ export class DshExternalSessionSync {
     }
 
     if (translated.kind === 'title') {
-      this.handleTitleProjection(state.dshSessionId, translated.title, { isBaseline: false });
+      this.handleTitleProjection(state.dshSessionId, translated.title, { isBaseline: false, seq: translated.seq });
       this.bindingStore.advanceSyncedSeq(state.dshSessionId, translated.seq);
       return false;
     }
@@ -1245,16 +1362,10 @@ export class DshExternalSessionSync {
       this.finalizePassiveThinking(state);
       this.finalizePassiveAssistant(state);
       this.bindingStore.advanceSyncedSeq(state.dshSessionId, translated.seq);
+      this.applyExternalTurnEnd(state.coworkSessionId, translated);
       if (translated.error) {
-        this.coworkStore.updateSession(state.coworkSessionId, { status: CoworkSessionStatusValue.Error });
-        this.runtimeBridge.emitSessionStatus(state.coworkSessionId, CoworkSessionStatusValue.Error);
         this.runtimeBridge.emitError(state.coworkSessionId, translated.error);
-      } else if (translated.aborted) {
-        this.coworkStore.updateSession(state.coworkSessionId, { status: CoworkSessionStatusValue.Idle });
-        this.runtimeBridge.emitSessionStatus(state.coworkSessionId, CoworkSessionStatusValue.Idle);
-      } else {
-        this.coworkStore.updateSession(state.coworkSessionId, { status: CoworkSessionStatusValue.Completed });
-        this.runtimeBridge.emitSessionStatus(state.coworkSessionId, CoworkSessionStatusValue.Completed);
+      } else if (!translated.aborted) {
         this.runtimeBridge.emitComplete(state.coworkSessionId, formatStoredDshSessionId(state.dshSessionId));
       }
       this.runtimeBridge.notifySessionsChanged([state.coworkSessionId]);

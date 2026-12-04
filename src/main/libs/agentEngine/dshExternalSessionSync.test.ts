@@ -2,16 +2,19 @@ import Database from 'better-sqlite3';
 import { EventEmitter } from 'events';
 import { describe, expect, test, vi } from 'vitest';
 
+import { AgentId } from '../../../shared/agent/constants';
 import {
   CoworkSessionSource,
   type CoworkSessionStatus,
   CoworkSessionStatusValue,
 } from '../../../shared/cowork/constants';
+import { RemoteRunStatus } from '../../../shared/remote/constants';
 import type { CoworkMessage } from '../../coworkStore';
 import {
   ensureLocalDshSessionBindingsTable,
   LocalDshSessionBindingStore,
 } from '../dsh/localDshSessionBindingStore';
+import { SessionTitleGenerator } from '../sessionTitleGenerator';
 import { deriveExternalTurnTraceId, DshDurableEventType } from './dshExternalEventTranslator';
 import {
   DshExternalSessionSync,
@@ -142,6 +145,7 @@ function createHarness(options: {
     statuses: [] as Array<{ sessionId: string; status: CoworkSessionStatus }>,
     completes: [] as Array<{ sessionId: string; claudeSessionId: string }>,
     errors: [] as Array<{ sessionId: string; error: string }>,
+    externalRunTerminations: [] as Array<{ sessionId: string; status: string }>,
     sessionsChanged: [] as string[][],
     mappedDshToCowork: new Map<string, string>(),
     registeredTurnUsages: [] as Array<{ traceId: string; coworkSessionId: string; userMessage: string; title?: string }>,
@@ -163,6 +167,8 @@ function createHarness(options: {
     emitSessionStatus: (sessionId, status) => emitted.statuses.push({ sessionId, status }),
     emitComplete: (sessionId, claudeSessionId) => emitted.completes.push({ sessionId, claudeSessionId }),
     emitError: (sessionId, error) => emitted.errors.push({ sessionId, error }),
+    emitExternalRunTerminated: (sessionId, status) =>
+      emitted.externalRunTerminations.push({ sessionId, status }),
     notifySessionsChanged: (sessionIds) => emitted.sessionsChanged.push(sessionIds),
     registerExternalTurnUsageContext: (params) => emitted.registeredTurnUsages.push(params),
     settleExternalTurnUsage: (coworkSessionId) => emitted.settledTurnUsageSessionIds.push(coworkSessionId),
@@ -199,6 +205,41 @@ async function flushMicrotasks(ticks = 6): Promise<void> {
 }
 
 describe('DshExternalSessionSync', () => {
+  test.each([false, true])('resolves a rollback fork before importing new journals (running=%s)', async (running) => {
+    const h = createHarness();
+    h.seedSession({ id: 'desktop', claudeSessionId: 'dsh:source', title: 'Existing conversation' });
+    h.seedSession({ id: 'other', claudeSessionId: 'dsh:other', title: 'Independent conversation' });
+    const client = new FakeDshClient();
+    const event = {
+      seq: 1,
+      type: DshDurableEventType.UserMessage,
+      time: 1000,
+      data: { source: { kind: 'user' }, message: { content: [{ type: 'text', text: 'History' }] } },
+    };
+    client.getSessionEvents.mockResolvedValue({ records: [{ event }], hasMore: false });
+    client.followSession.mockImplementation(async function* () { yield { type: 'event', event }; });
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    const finishRollback = h.sync.beginRollbackBinding('source');
+
+    for (const sessionId of ['source', 'fork', 'external', 'other']) {
+      client.emit('remote:api-session/added', { sessionId, blank: false, running });
+    }
+    await vi.waitFor(() => expect(h.sessions.get('other')?.messages).toHaveLength(1));
+    expect(h.sessions.size).toBe(2);
+
+    h.coworkStore.updateSession('desktop', { claudeSessionId: 'dsh:fork' });
+    h.sync.recordLocalBinding('desktop', 'fork');
+    h.sync.recordCommittedSeq('fork', event.seq);
+    h.internalDsh.add('source');
+    finishRollback();
+
+    await vi.waitFor(() => expect(h.bindingStore.getByDshSessionId('external')).not.toBeNull());
+    expect(h.sessions.size).toBe(3);
+    expect(h.bindingStore.getByDshSessionId('fork')?.coworkSessionId).toBe('desktop');
+    expect(h.sessions.get('desktop')?.messages).toHaveLength(0);
+    h.sync.dispose();
+  });
+
   test('streams an external turn on an existing desktop session and advances synced_seq idempotently', async () => {
     const h = createHarness();
     h.seedSession({ id: 'cw-1', claudeSessionId: 'dsh:dsh-1', title: 'My Desktop Task' });
@@ -460,6 +501,118 @@ describe('DshExternalSessionSync', () => {
     expect(h.emitted.sessionsChanged).toContainEqual(['cw-desk']);
   });
 
+  test.each([false, true])('preserves full manual rename across delayed echoes (newer external edit=%s)', async externalEdit => {
+    const h = createHarness();
+    const nativeId = 'native';
+    const original = '甲'.repeat(40);
+    const renamed = '乙'.repeat(40);
+    h.seedSession({ id: 'cw', claudeSessionId: 'dsh:native', title: original });
+    const receipt = Promise.withResolvers<{ seq: number }>();
+    h.coworkStore.updateSession('cw', { title: renamed });
+    const write = h.sync.syncLocalTitle('cw', nativeId, () => receipt.promise);
+    const project = (seq: number, title: string) => h.sync.handleTitleProjection(nativeId, title, { seq, isBaseline: false });
+    project(6, '甲'.repeat(26));
+    project(8, '乙'.repeat(26));
+    if (externalEdit) project(9, 'External rename');
+    expect(h.sessions.get('cw')?.title).toBe(renamed);
+    receipt.resolve({ seq: 8 });
+    await write;
+    project(6, '甲'.repeat(26));
+    project(8, '乙'.repeat(26));
+    expect(h.sessions.get('cw')?.title).toBe(externalEdit ? 'External rename' : renamed);
+    project(10, 'Next rename');
+    expect(h.sessions.get('cw')?.title).toBe('Next rename');
+    expect(h.bindingStore.getByDshSessionId(nativeId)?.syncedSeq).toBe(-1);
+    h.sync.dispose();
+  });
+
+  test.each([8, 9])('reconciles a deferred title at seq %i after a failed local rename', async seq => {
+    const h = createHarness();
+    h.seedSession({ id: 'cw', claudeSessionId: 'dsh:native', title: 'Original desktop title' });
+    await h.sync.syncLocalTitle('cw', 'native', async () => ({ seq: 8 }));
+    h.coworkStore.updateSession('cw', { title: 'Local edit' });
+    const receipt = Promise.withResolvers<{ seq: number }>();
+    const write = h.sync.syncLocalTitle('cw', 'native', () => receipt.promise);
+    h.sync.handleTitleProjection('native', 'Native title', { seq, isBaseline: false });
+    expect(h.sessions.get('cw')?.title).toBe('Local edit');
+    receipt.reject(new Error('rename rejected'));
+    await expect(write).rejects.toThrow('rename rejected');
+    expect(h.sessions.get('cw')?.title).toBe(seq > 8 ? 'Native title' : 'Local edit');
+    h.sync.dispose();
+  });
+
+  test('serializes rapid local renames and releases the title queue after an RPC failure', async () => {
+    const h = createHarness();
+    h.seedSession({ id: 'cw', claudeSessionId: 'dsh:native', title: 'Latest desktop title' });
+    const receipt = Promise.withResolvers<{ seq: number }>();
+    const first = h.sync.syncLocalTitle('cw', 'native', () => receipt.promise);
+    const rename = vi.fn(async () => ({ seq: 5 }));
+    const second = h.sync.syncLocalTitle('cw', 'native', rename);
+    await flushMicrotasks();
+    expect(rename).not.toHaveBeenCalled();
+    receipt.reject(new Error('offline'));
+    await expect(first).rejects.toThrow('offline');
+    await second;
+    expect(rename).toHaveBeenCalledOnce();
+    await expect(h.sync.syncLocalTitle('cw', 'native', async () => { throw new Error('offline'); })).rejects.toThrow();
+    h.sync.handleTitleProjection('native', 'Remote rename', { isBaseline: false, seq: 6 });
+    expect(h.sessions.get('cw')?.title).toBe('Remote rename');
+    h.sync.dispose();
+  });
+
+  test('a native title echo preserves the full desktop title and its pending generated replacement', async () => {
+    const h = createHarness();
+    const expectedTitle = '测'.repeat(40);
+    h.seedSession({ id: 'cw', claudeSessionId: 'dsh:native', title: expectedTitle });
+    const response = Promise.withResolvers<Response>();
+    const generator = new SessionTitleGenerator({
+      getAuth: () => ({ sessionKey: 'owner', accessToken: 'token', headers: {} }),
+      getBaseUrl: () => 'https://example.test',
+      fetch: () => response.promise,
+      getSession: id => h.sessions.get(id) ?? null,
+      setTitle: (id, title) => h.coworkStore.updateSession(id, { title }),
+    });
+    const pending = generator.generate({ sessionId: 'cw', text: expectedTitle, expectedTitle });
+    h.sync.handleTitleProjection('native', '测'.repeat(26), { isBaseline: false });
+    expect(h.sessions.get('cw')?.title).toBe(expectedTitle);
+    expect(h.emitted.sessionsChanged).toHaveLength(0);
+    response.resolve(Response.json({ code: 0, data: { title: '生成的标题' } }));
+    await expect(pending).resolves.toBe('生成的标题');
+    expect(h.sessions.get('cw')?.title).toBe('生成的标题');
+    h.sync.dispose();
+  });
+
+  test.each([CoworkSessionSource.Im, CoworkSessionSource.Scheduled, CoworkSessionSource.DshExternal])(
+    'applies native title changes on %s sessions even when they match a shortened desktop title',
+    source => {
+      const h = createHarness();
+      h.seedSession({ id: 'cw', claudeSessionId: 'dsh:native', title: '测'.repeat(40), source });
+      h.sync.handleTitleProjection('native', '测'.repeat(26), { isBaseline: false });
+      expect(h.sessions.get('cw')?.title).toBe('测'.repeat(26));
+      h.sync.dispose();
+    },
+  );
+
+  test.each([false, true])('keeps the full desktop title when replaying native titles (running=%s)', async running => {
+    const h = createHarness();
+    const expectedTitle = '😀'.repeat(25);
+    h.seedSession({ id: 'cw', claudeSessionId: 'dsh:native', title: expectedTitle });
+    h.bindingStore.upsertBinding({ coworkSessionId: 'cw', dshSessionId: 'native', syncedSeq: 0 });
+    const client = new FakeDshClient();
+    const records = ['old title', '😀'.repeat(20)].map((title, i) => ({
+      event: { seq: i + 1, type: DshDurableEventType.SessionTitle, data: { title } },
+    }));
+    client.getSessionEvents.mockResolvedValue({ records, hasMore: false });
+    client.followSession.mockImplementation(async function* () { yield { type: 'snapshot', records }; });
+    client.listSessions.mockResolvedValue({ items: [{ sessionId: 'native', cwd: '/work', blank: false, running }] });
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await vi.waitFor(() => expect(h.bindingStore.getByDshSessionId('native')?.syncedSeq).toBe(2));
+    expect(h.sessions.get('cw')?.title).toBe(expectedTitle);
+    h.sync.handleTitleProjection('native', '😀'.repeat(19), { isBaseline: false });
+    expect(h.sessions.get('cw')?.title).toBe('😀'.repeat(19));
+    h.sync.dispose();
+  });
+
   test('aborts passive follow cleanly on local takeover or session deletion', async () => {
     const h = createHarness();
     h.seedSession({ id: 'cw-takeover', claudeSessionId: 'dsh:dsh-takeover' });
@@ -500,5 +653,327 @@ describe('DshExternalSessionSync', () => {
     h.sync.handleCoworkSessionDeleted('cw-takeover');
     expect(h.sync.hasActivePassiveFollow('dsh-takeover')).toBe(false);
     expect(h.bindingStore.getByCoworkSessionId('cw-takeover')).toBeNull();
+  });
+
+  test('reconcileByCoworkSessionId does not emit sessionStatus or touch status for migrated sessions with no new messages', async () => {
+    const h = createHarness();
+    h.seedSession({
+      id: 'cw-migrated',
+      claudeSessionId: 'dsh:dsh-migrated',
+      status: CoworkSessionStatusValue.Completed,
+      messages: [
+        { id: 'old-u', type: 'user', content: 'Migrated question', timestamp: 5000 },
+        { id: 'old-a', type: 'assistant', content: 'Migrated answer', timestamp: 5100 },
+      ],
+    });
+    h.bindingStore.upsertBinding({ coworkSessionId: 'cw-migrated', dshSessionId: 'dsh-migrated', syncedSeq: -1 });
+    const updateSpy = vi.spyOn(h.coworkStore, 'updateSession');
+
+    const client = new FakeDshClient();
+    client.getSessionEvents.mockResolvedValue({
+      records: [
+        {
+          event: {
+            seq: 1,
+            type: DshDurableEventType.UserMessage,
+            time: 5000,
+            data: { source: { kind: 'user' }, message: { content: [{ type: 'text', text: 'Migrated question' }] } },
+          },
+        },
+        {
+          event: {
+            seq: 2,
+            type: DshDurableEventType.AssistantMessage,
+            time: 5100,
+            data: { message: { content: [{ type: 'text', text: 'Migrated answer' }] } },
+          },
+        },
+        {
+          event: {
+            seq: 3,
+            type: DshDurableEventType.TurnEnd,
+            time: 5105,
+            data: { reason: { kind: 'completed' } },
+          },
+        },
+      ],
+      hasMore: false,
+    });
+
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+
+    await h.sync.reconcileByCoworkSessionId('cw-migrated');
+
+    expect(h.bindingStore.getByDshSessionId('dsh-migrated')?.syncedSeq).toBe(3);
+    expect(h.emitted.statuses).toEqual([]);
+    expect(h.emitted.settledTurnUsageSessionIds).toEqual([]);
+    expect(updateSpy).not.toHaveBeenCalled();
+  });
+
+  test('reconcileByCoworkSessionId does not emit sessionStatus when only a title event arrives without new messages', async () => {
+    const h = createHarness();
+    h.seedSession({
+      id: 'cw-title-only',
+      claudeSessionId: 'dsh:dsh-title-only',
+      title: 'Old Title',
+      status: CoworkSessionStatusValue.Completed,
+      messages: [
+        { id: 'old-u', type: 'user', content: 'Migrated question', timestamp: 5000 },
+      ],
+    });
+    h.bindingStore.upsertBinding({ coworkSessionId: 'cw-title-only', dshSessionId: 'dsh-title-only', syncedSeq: -1 });
+
+    const client = new FakeDshClient();
+    client.getSessionEvents.mockResolvedValue({
+      records: [
+        {
+          event: {
+            seq: 1,
+            type: DshDurableEventType.SessionTitle,
+            time: 5005,
+            data: { title: 'Projected Title' },
+          },
+        },
+        {
+          event: {
+            seq: 2,
+            type: DshDurableEventType.TurnEnd,
+            time: 5010,
+            data: { reason: { kind: 'completed' } },
+          },
+        },
+      ],
+      hasMore: false,
+    });
+
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+
+    await h.sync.reconcileByCoworkSessionId('cw-title-only');
+
+    expect(h.sessions.get('cw-title-only')!.title).toBe('Projected Title');
+    expect(h.emitted.statuses).toEqual([]);
+    expect(h.emitted.settledTurnUsageSessionIds).toEqual([]);
+  });
+
+  test('reconcileByCoworkSessionId still settles a running session on turnEnd without new messages', async () => {
+    const h = createHarness();
+    h.seedSession({
+      id: 'cw-running',
+      claudeSessionId: 'dsh:dsh-running',
+      status: CoworkSessionStatusValue.Running,
+      messages: [
+        { id: 'm-1', type: 'user', content: 'Hello', timestamp: 5000 },
+      ],
+    });
+    h.bindingStore.upsertBinding({ coworkSessionId: 'cw-running', dshSessionId: 'dsh-running', syncedSeq: 1 });
+
+    const client = new FakeDshClient();
+    client.getSessionEvents.mockResolvedValue({
+      records: [
+        {
+          event: {
+            seq: 2,
+            type: DshDurableEventType.TurnEnd,
+            time: 6000,
+            data: { reason: { kind: 'completed' } },
+          },
+        },
+      ],
+      hasMore: false,
+    });
+
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+
+    await h.sync.reconcileByCoworkSessionId('cw-running');
+
+    expect(h.sessions.get('cw-running')!.status).toBe(CoworkSessionStatusValue.Completed);
+    expect(h.emitted.statuses).toEqual([
+      { sessionId: 'cw-running', status: CoworkSessionStatusValue.Completed },
+    ]);
+  });
+
+  test('reconcileByCoworkSessionId emits completed status and settles turn usage when new messages are ingested', async () => {
+    const h = createHarness();
+    h.seedSession({
+      id: 'cw-new-turn',
+      claudeSessionId: 'dsh:dsh-new-turn',
+      status: CoworkSessionStatusValue.Completed,
+      messages: [
+        { id: 'old-u', type: 'user', content: 'Earlier prompt', timestamp: 5000 },
+      ],
+    });
+    h.bindingStore.upsertBinding({ coworkSessionId: 'cw-new-turn', dshSessionId: 'dsh-new-turn', syncedSeq: -1 });
+
+    const client = new FakeDshClient();
+    client.getSessionEvents.mockResolvedValue({
+      records: [
+        {
+          event: {
+            seq: 3,
+            type: DshDurableEventType.UserMessage,
+            time: 10000,
+            data: { source: { kind: 'user', rpcId: 'ext-1' }, message: { content: [{ type: 'text', text: 'Follow up' }] } },
+          },
+        },
+        {
+          event: {
+            seq: 4,
+            type: DshDurableEventType.AssistantMessage,
+            time: 10005,
+            data: { message: { content: [{ type: 'text', text: 'Follow up answer' }] } },
+          },
+        },
+        {
+          event: {
+            seq: 5,
+            type: DshDurableEventType.TurnEnd,
+            time: 10010,
+            data: { reason: { kind: 'completed' } },
+          },
+        },
+      ],
+      hasMore: false,
+    });
+
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+
+    await h.sync.reconcileByCoworkSessionId('cw-new-turn');
+
+    expect(h.emitted.messages).toHaveLength(2);
+    expect(h.emitted.statuses).toEqual([
+      { sessionId: 'cw-new-turn', status: CoworkSessionStatusValue.Completed },
+    ]);
+    expect(h.emitted.settledTurnUsageSessionIds).toEqual(['cw-new-turn']);
+  });
+
+  test('routes external session in main workspace to main even when another agent shares that cwd', async () => {
+    const h = createHarness({
+      agents: [
+        { id: AgentId.Main, workingDirectory: '', enabled: true },
+        { id: 'app', workingDirectory: '/default-work', enabled: true },
+      ],
+    });
+    const client = new FakeDshClient();
+    client.listSessions.mockResolvedValue({
+      items: [
+        {
+          sessionId: 'dsh-main-tie',
+          cwd: '/default-work',
+          running: false,
+          blank: false,
+          updatedAt: 5000,
+        },
+      ],
+    });
+    client.getSessionEvents.mockResolvedValue({
+      records: [
+        {
+          event: {
+            seq: 1,
+            type: DshDurableEventType.UserMessage,
+            time: 5000,
+            data: { content: '怎么这么慢', source: { kind: 'user', rpcId: 'ext-rpc' } },
+          },
+        },
+        {
+          event: {
+            seq: 2,
+            type: DshDurableEventType.TurnEnd,
+            time: 5100,
+            data: { reason: { kind: 'completed' } },
+          },
+        },
+      ],
+      hasMore: false,
+    });
+
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks(12);
+
+    const created = [...h.sessions.values()].find((s) => s.claudeSessionId === 'dsh:dsh-main-tie');
+    expect(created).toBeDefined();
+    expect(created?.agentId).toBe(AgentId.Main);
+    expect(h.emitted.externalRunTerminations).toContainEqual({
+      sessionId: created!.id,
+      status: RemoteRunStatus.Succeeded,
+    });
+  });
+
+  test('emits external run termination when passive follow observes an aborted turn', async () => {
+    const h = createHarness();
+    h.seedSession({ id: 'cw-abort', claudeSessionId: 'dsh:dsh-abort' });
+    h.bindingStore.upsertBinding({ coworkSessionId: 'cw-abort', dshSessionId: 'dsh-abort', syncedSeq: 1 });
+
+    const client = new FakeDshClient();
+    client.followSession.mockImplementation(async function* () {
+      yield { type: 'snapshot', header: { cwd: '/work' }, records: [] };
+      yield { type: 'event', event: { seq: 2, type: DshDurableEventType.TurnStart, time: 1000, data: {} } };
+      yield {
+        type: 'event',
+        event: {
+          seq: 3,
+          type: DshDurableEventType.TurnEnd,
+          time: 1200,
+          data: { reason: { kind: 'aborted', reason: { kind: 'user' } } },
+        },
+      };
+    });
+
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+
+    client.emit('remote:api-session/status', 'dsh-abort', true);
+    await flushMicrotasks(12);
+
+    expect(h.sessions.get('cw-abort')?.status).toBe(CoworkSessionStatusValue.Idle);
+    expect(h.emitted.completes).toEqual([]);
+    expect(h.emitted.externalRunTerminations).toContainEqual({
+      sessionId: 'cw-abort',
+      status: RemoteRunStatus.Cancelled,
+    });
+  });
+  test('does not apply an earlier terminal event when a newer turn has already started', async () => {
+    const h = createHarness();
+    h.seedSession({ id: 'cw-next', claudeSessionId: 'dsh:next', status: CoworkSessionStatusValue.Running });
+    h.bindingStore.upsertBinding({ coworkSessionId: 'cw-next', dshSessionId: 'next', syncedSeq: 1 });
+    const client = new FakeDshClient();
+    client.getSessionEvents.mockResolvedValue({
+      records: [
+        { event: { seq: 2, type: DshDurableEventType.TurnEnd, data: { reason: { kind: 'completed' } } } },
+        { event: { seq: 3, type: DshDurableEventType.TurnStart, data: {} } },
+      ],
+      hasMore: false,
+    });
+
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await h.sync.reconcileByCoworkSessionId('cw-next');
+
+    expect(h.sessions.get('cw-next')?.status).toBe(CoworkSessionStatusValue.Running);
+    expect(h.emitted.externalRunTerminations).toEqual([]);
+  });
+
+  test('settles a missed cancellation when an idle status arrives after the follow stream closes', async () => {
+    const h = createHarness();
+    h.seedSession({ id: 'cw-gap', claudeSessionId: 'dsh:gap' });
+    h.bindingStore.upsertBinding({ coworkSessionId: 'cw-gap', dshSessionId: 'gap', syncedSeq: 1 });
+    const client = new FakeDshClient();
+    client.listSessions.mockResolvedValue({ items: [{ sessionId: 'gap', running: true }] });
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+    expect(h.sync.hasActivePassiveFollow('gap')).toBe(false);
+
+    client.getSessionEvents.mockResolvedValue({
+      records: [{ event: { seq: 2, type: DshDurableEventType.TurnEnd, data: { reason: { kind: 'aborted' } } } }],
+      hasMore: false,
+    });
+    client.emit('remote:api-session/status', 'gap', false);
+    await flushMicrotasks(12);
+
+    expect(h.sessions.get('cw-gap')?.status).toBe(CoworkSessionStatusValue.Idle);
+    expect(h.emitted.externalRunTerminations).toEqual([{ sessionId: 'cw-gap', status: RemoteRunStatus.Cancelled }]);
   });
 });

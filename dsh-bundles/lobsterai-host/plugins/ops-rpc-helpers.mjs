@@ -94,6 +94,8 @@ export function mergeBoundSessionContext(prev, payload, validPermissionPresets =
 
   const context = {
     ...base,
+    ...(typeof p.sessionTitle?.desktopTitle === 'string'
+      ? { sessionTitle: p.sessionTitle } : {}),
     ...(typeof p.userQuestionsDisabled === 'boolean' ? { userQuestionsDisabled: p.userQuestionsDisabled } : {}),
     ...goalToolsEnabledPatch,
     ...(typeof p.agentId === 'string' ? { agentId: p.agentId } : {}),
@@ -111,6 +113,8 @@ export function mergeBoundSessionContext(prev, payload, validPermissionPresets =
     ...(Array.isArray(p.allowedSkillIds) || p.allowedSkillIds === null
       ? { allowedSkillIds: p.allowedSkillIds }
       : {}),
+    ...(typeof p.remoteRequestId === 'string' || p.remoteRequestId === null ? { remoteRequestId: p.remoteRequestId } : {}),
+    ...(Array.isArray(p.remoteAllowedAgentIds) || p.remoteAllowedAgentIds === null ? { remoteAllowedAgentIds: p.remoteAllowedAgentIds } : {}),
     ...(Array.isArray(p.selectedSkillIds)
       ? {
           selectedSkillIds: p.selectedSkillIds
@@ -121,6 +125,7 @@ export function mergeBoundSessionContext(prev, payload, validPermissionPresets =
       : p.selectedSkillIds === null
         ? { selectedSkillIds: [] }
         : {}),
+    ...(typeof p.imDeliveryInstruction === 'string' ? { imDeliveryInstruction: p.imDeliveryInstruction } : {}),
     ...customSystemPromptPatch,
     ...(typeof p.officeAgentPrompt === 'string' && p.officeAgentPrompt.trim().length > 0
       ? { officeAgentPrompt: p.officeAgentPrompt }
@@ -149,6 +154,8 @@ export function mergeBoundSessionContext(prev, payload, validPermissionPresets =
     context.contextWindowOverride = p.contextWindowOverride;
   }
 
+  // A partially populated or older remote binding cannot inherit local delegation privileges.
+  if (context.remoteRequestId && !Array.isArray(context.remoteAllowedAgentIds)) context.remoteAllowedAgentIds = [];
   return {
     nextPreset,
     context,
@@ -237,4 +244,23 @@ export function resolveFallbackAgentContextForExternalSession(
     memoryEnabled: state?.memoryEnabled !== false,
     externalDefaultFallback: true,
   };
+}
+
+// The native title records whether DSH generated it or someone explicitly renamed it.
+// Pin the desktop or channel title before DSH sees the decorated first prompt.
+export function syncBoundSessionTitle(titles, session, binding) {
+  if (!session || !titles || !binding) return;
+  const { channelTitle, desktopTitle } = binding;
+  if (!desktopTitle?.trim()) return;
+  const current = titles.get(session);
+  if (current?.source.kind === 'user') return;
+  // A different desktop title can be a local rename made while DSH was offline.
+  // A fresh native session must inherit that name before it sees the first prompt.
+  const title = channelTitle && current?.title === desktopTitle ? channelTitle : desktopTitle;
+  try {
+    titles.rename(session, title);
+  } catch (error) {
+    // Older callers can bind a title containing only terminal or invisible controls.
+    if (error?.name !== 'SessionTitleInvalidError') throw error;
+  }
 }

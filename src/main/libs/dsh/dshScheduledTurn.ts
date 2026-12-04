@@ -8,8 +8,12 @@ import {
   RunDeliveryStatus,
 } from '../../../scheduledTask/constants';
 import type { ScheduledTask } from '../../../scheduledTask/types';
+import { isPopoGroupDelivery } from '../../../shared/im/popoMentions';
+import { PlatformRegistry } from '../../../shared/platform';
 import type { CoworkStore } from '../../coworkStore';
 import { t } from '../../i18n';
+import { scheduledPopoInstruction, scheduledPopoMessage } from '../../im/popoScheduledDelivery';
+import { type AutomationOwnershipPort, automationSessionOptions, canUseAutomationSource, imAutomationSourceId, prepareAutomationTurn, scheduledAutomationSourceId } from '../../remote/automationOwnership';
 import type { LobsterSchedulerRunResult } from '../../scheduledTask/lobsterScheduler';
 import type { DshRuntimeAdapter } from '../agentEngine/dshRuntimeAdapter';
 
@@ -21,7 +25,8 @@ export interface ExecuteDshScheduledTaskDeps {
     start(): Promise<void>;
   };
   runtimeAdapter: ScheduledRuntime;
-  coworkStore: Partial<Pick<CoworkStore, 'prepareScheduledTaskSession' | 'getScheduledRunSummary'>>;
+  coworkStore: AutomationOwnershipPort & Partial<Pick<CoworkStore, 'prepareScheduledTaskSession' | 'getScheduledRunSummary'>>;
+  reconcileSession?: (sessionId: string) => Promise<boolean>;
   getDefaultCwd: (agentId?: string) => string;
   channelsBridge?: {
     sendProactiveMessage(params: {
@@ -29,6 +34,7 @@ export interface ExecuteDshScheduledTaskDeps {
       instanceId?: string;
       chatId: string;
       text: string;
+      replyContext?: Record<string, unknown>;
       workspaceRoot?: string;
     }): Promise<unknown>;
   } | null;
@@ -37,6 +43,7 @@ export interface ExecuteDshScheduledTaskDeps {
 }
 
 export interface RunScheduledTurnOptions {
+  turnOptions?: ReturnType<typeof prepareAutomationTurn> & { imDeliveryInstruction?: string };
   timeoutSeconds?: number;
   timeoutMs?: number;
   requestId?: string;
@@ -87,7 +94,8 @@ export async function runScheduledTurn(
 ): Promise<boolean> {
   if (signal.aborted) return true;
   const { timeoutMs, label } = resolveTimeoutMs(options);
-  return new Promise<boolean>((resolve, reject) => {
+  let submission: Promise<void> | undefined;
+  const wasStopped = await new Promise<boolean>((resolve, reject) => {
     let settled = false;
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
 
@@ -150,13 +158,18 @@ export async function runScheduledTurn(
       }, timeoutMs);
     }
 
-    void runtime.startSession(sessionId, prompt, { agentId, autoApprove: true, requestId: options?.requestId }).catch(error => {
+    submission = runtime.startSession(sessionId, prompt, { agentId, autoApprove: true, requestId: options?.requestId, ...options?.turnOptions });
+    void submission.catch(error => {
       if (settled) return;
       settled = true;
       cleanup();
       reject(error);
     });
   });
+  // The UI completion precedes the request-bound terminal evidence. Keep the scheduler
+  // reservation until that observation finishes, including when the next trigger is manual.
+  if (!wasStopped && options?.turnOptions?.localTurnEvidence) await submission;
+  return wasStopped;
 }
 
 /**
@@ -251,8 +264,15 @@ export async function executeDshScheduledTask(
   }
   signal.throwIfAborted();
 
+  const store = deps.coworkStore;
+  const sourceId = scheduledAutomationSourceId(task.id);
+  const creationOptions = automationSessionOptions(store, sourceId);
+  if (store.agentOwnership?.canView(task.agentId || 'main', creationOptions.owner) === false) {
+    throw new Error('Scheduled task agent is unavailable');
+  }
   const { payload } = task;
   const promptText = payload.kind === PayloadKind.AgentTurn ? payload.message : payload.text;
+  const popoGroup = task.delivery.mode === DeliveryMode.Announce && isPopoGroupDelivery(task.delivery.channel, task.delivery.to);
   const modelOverride =
     payload.kind === PayloadKind.AgentTurn
     && typeof payload.model === 'string'
@@ -285,7 +305,6 @@ export async function executeDshScheduledTask(
   }
   const cwd = workingDirectory || deps.getDefaultCwd(agentId);
 
-  const store = deps.coworkStore;
   if (!store.prepareScheduledTaskSession || !store.getScheduledRunSummary) {
     throw new Error('Scheduled task conversation store is unavailable.');
   }
@@ -295,13 +314,25 @@ export async function executeDshScheduledTask(
 
   let stopped = false;
   try {
+    const turnOptions = prepareAutomationTurn(store, sessionId, sourceId);
+    if (turnOptions.localTurnEvidence && store.remote
+      && (store.remote.activeDecisionRun(sessionId) || store.remote.get(`inputFence:${sessionId}`))) {
+      // startSession rotates the native session. Recover the previous request while
+      // its binding is still intact and before appending another user message.
+      await store.remote.waitRunRecovery();
+      signal.throwIfAborted();
+      if (!await deps.reconcileSession?.(sessionId)) throw new Error(t('scheduledPreviousRunUnconfirmed'));
+      signal.throwIfAborted();
+      turnOptions.checkAccount?.();
+    }
     stopped = await runScheduledTurn(
       deps.runtimeAdapter,
       sessionId,
       agentId,
       promptText,
       signal,
-      { timeoutSeconds, requestId: runId },
+      { timeoutSeconds, requestId: runId, turnOptions: popoGroup
+        ? { ...turnOptions, imDeliveryInstruction: scheduledPopoInstruction(task.delivery) } : turnOptions },
     );
   } catch (error) {
     if (signal.aborted) {
@@ -313,7 +344,7 @@ export async function executeDshScheduledTask(
       deliveryStatus: RunDeliveryStatus.NotRequested,
     };
   }
-  if (stopped || signal.aborted) {
+  if (stopped || signal.aborted || !canUseAutomationSource(store, sourceId)) {
     return { sessionId, stopped: true, deliveryStatus: RunDeliveryStatus.NotRequested };
   }
 
@@ -329,11 +360,15 @@ export async function executeDshScheduledTask(
     && deps.channelsBridge
   ) {
     try {
+      const platform = PlatformRegistry.platformOfChannel(task.delivery.channel) ?? task.delivery.channel;
+      if (!canUseAutomationSource(store, imAutomationSourceId(platform, task.delivery.accountId))) throw new Error('Delivery channel belongs to another account');
+      const text = summary || `[${task.name}] Completed.`;
+      const message = popoGroup ? scheduledPopoMessage(task.delivery, promptText, text) : { text };
       await deps.channelsBridge.sendProactiveMessage({
         platform: task.delivery.channel,
         instanceId: task.delivery.accountId,
         chatId: task.delivery.to,
-        text: summary || `[${task.name}] Completed.`,
+        ...message,
         workspaceRoot: cwd,
       });
       deliveryStatus = RunDeliveryStatus.Delivered;

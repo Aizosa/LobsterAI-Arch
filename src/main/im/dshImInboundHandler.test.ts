@@ -1,12 +1,15 @@
+import { pathToFileURL } from 'node:url';
+
 import { EventEmitter } from 'events';
 import { describe, expect, test, vi } from 'vitest';
 
 import { CoworkErrorI18nKey } from '../../common/coworkErrorClassify';
-import { DSH_APPROVAL_REQUEST_ID_PREFIX } from '../../shared/dshEngine/hostConstants';
+import { DSH_APPROVAL_REQUEST_ID_PREFIX, RetainedImPlatform } from '../../shared/dshEngine/hostConstants';
+import { ImPeerKind } from '../../shared/platform';
 import { ProviderName } from '../../shared/providers/constants';
 import type { CoworkMessage, CoworkSession } from '../coworkStore';
 import { getLanguage, setLanguage, t } from '../i18n';
-import type { PermissionResult } from '../libs/agentEngine/types';
+import type { CoworkLocalMediaAttachment, PermissionResult } from '../libs/agentEngine/types';
 import {
   DshImAttachmentKind,
   DshImInboundHandler,
@@ -16,6 +19,8 @@ import {
 import type { IMSessionMapping, Platform } from './types';
 
 vi.mock('electron', () => ({ app: { getAppPath: () => process.cwd(), getPath: () => '/private/tmp' } }));
+
+const deliveryOptions = { imDeliveryInstruction: expect.stringContaining('MEDIA:./') };
 
 class FakeRuntime extends EventEmitter {
   startSession = vi.fn(async () => {});
@@ -82,6 +87,7 @@ function createFixture(options?: {
   };
 
   const imStore = {
+    getWeixinQuotedFiles: vi.fn<(_session: string, _keys: string[]) => CoworkLocalMediaAttachment[]>(() => []),
     resolveQQGroupPeer: (_platform: Platform, groupPeer: string) => groupPeer,
     canReuseQQGroupSession: () => true,
     findSharedGroupMapping: vi.fn((platform: Platform, groupId: string, _chatId: string, agentId: string) =>
@@ -163,6 +169,95 @@ function createFixture(options?: {
 }
 
 describe('DshImInboundHandler', () => {
+  test.each([RetainedImPlatform.Weixin, RetainedImPlatform.WeCom, RetainedImPlatform.Feishu, RetainedImPlatform.DingTalk])('%s sends a first-turn screenshot to the requesting chat', async platform => {
+    const { handler, runtime, pushMessage, sendReply } = createFixture();
+    const replyContext = { messageId: 'original' };
+    runtime.startSession.mockImplementationOnce(async (id: string) => {
+      pushMessage(id, { id: 'result', type: 'assistant', content: '截图在 `/tmp/workspace/screen.png`。' });
+      runtime.emit('complete', id);
+    });
+    await handler.enqueue({ platform, chatId: 'owner', text: '截一张图发给我', replyContext });
+    expect(sendReply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      platform, chatId: 'owner', replyContext, workspaceRoot: '/tmp/workspace', text: 'MEDIA:' + pathToFileURL('/tmp/workspace/screen.png').href,
+    }));
+  });
+
+  test.each([RetainedImPlatform.Weixin, RetainedImPlatform.WeCom, RetainedImPlatform.Feishu, RetainedImPlatform.DingTalk])('%s clarification delivers the selected workspace file to the current chat', async platform => {
+    const { handler, runtime, pushMessage, sendReply } = createFixture();
+    const event = { platform, chatId: 'owner' };
+    const request = '把桌面上的文件发给我';
+    runtime.startSession.mockImplementationOnce(async (id: string) => {
+      pushMessage(id, { id: 'request', type: 'user', content: request });
+      pushMessage(id, { id: 'table', type: 'assistant', content: '| 文件 | 说明 |\n| --- | --- |\n| `example.txt` | 测试 |' });
+      runtime.emit('complete', id);
+    });
+    await handler.enqueue({ ...event, text: request });
+    runtime.continueSession.mockImplementationOnce(async (id: string) => {
+      pushMessage(id, { id: 'path', type: 'assistant', content: '文件在 `/tmp/workspace/example.txt`。' });
+      runtime.emit('complete', id);
+    });
+    await handler.enqueue({ ...event, text: '就是你表格里的第一个文件' });
+    expect(sendReply).toHaveBeenLastCalledWith(expect.objectContaining({
+      chatId: 'owner', workspaceRoot: '/tmp/workspace', text: 'MEDIA:' + pathToFileURL('/tmp/workspace/example.txt').href,
+    }));
+  });
+
+  test('Weixin help and idle stop leave other conversations running', async () => {
+    const { handler, runtime, sendReply, coworkStore } = createFixture();
+    const event = { platform: RetainedImPlatform.Weixin, chatId: 'owner' };
+    const turn = handler.enqueue({ ...event, text: 'hello' });
+    await vi.waitFor(() => expect(runtime.startSession).toHaveBeenCalledTimes(1));
+    await handler.enqueue({ ...event, text: '/help' });
+    expect(sendReply).toHaveBeenLastCalledWith(expect.objectContaining({ text: t('imWeixinCommandHelp') }));
+    await handler.enqueue({ ...event, chatId: 'someone-else', text: '/stop' });
+    expect(sendReply).toHaveBeenLastCalledWith(expect.objectContaining({ text: t('imWeixinNothingToStop') }));
+    expect(runtime.stopSession).not.toHaveBeenCalled();
+    await handler.enqueue({ ...event, text: '/stop' });
+    await turn;
+    expect(runtime.stopSession).toHaveBeenCalledExactlyOnceWith('cowork-session-1');
+    expect(runtime.continueSession).not.toHaveBeenCalled();
+    expect(coworkStore.createSession).toHaveBeenCalledTimes(1);
+  });
+
+  test('Weixin reports a native goal query that produced no assistant message', async () => {
+    const { handler, runtime, sendReply } = createFixture();
+    runtime.startSession.mockImplementationOnce(async (id: string) => { runtime.emit('complete', id); });
+    await handler.enqueue({ platform: RetainedImPlatform.Weixin, chatId: 'owner', text: '/goal' });
+    expect(sendReply).toHaveBeenCalledWith(expect.objectContaining({ text: t('imWeixinNoGoal') }));
+  });
+
+  test('Weixin stop cancels a buffered image before model dispatch', async () => {
+    const { handler, runtime, sendReply } = createFixture({ mediaCoalesceMs: 500 });
+    const event = { platform: RetainedImPlatform.Weixin, chatId: 'owner' };
+    const buffered = handler.enqueue({ ...event, text: '', attachments: [{
+      kind: DshImAttachmentKind.Image, mimeType: 'image/png', dataBase64: 'AAAA', sizeBytes: 3,
+    }] });
+    await handler.enqueue({ ...event, text: '/stop' });
+    await buffered;
+    expect(sendReply).toHaveBeenCalledWith(expect.objectContaining({ text: t('imReplyStopped') }));
+    expect(runtime.startSession).not.toHaveBeenCalled();
+  });
+
+  test.each(['/new', '/reset'])('Weixin %s rotates the persisted mapping before the following queued turn', async command => {
+    const { handler, coworkStore, imStore, runtime, sendReply } = createFixture();
+    const old = coworkStore.createSession('original', '/tmp/workspace');
+    const event = { platform: RetainedImPlatform.Weixin, chatId: 'owner' };
+    imStore.createSessionMapping('owner', RetainedImPlatform.Weixin, old.id);
+    const reset = handler.enqueue({ ...event, text: command, messageId: 'reset' });
+    const followUp = handler.enqueue({ ...event, text: 'hello', messageId: 'next' });
+    await vi.waitFor(() => expect(runtime.continueSession).toHaveBeenCalledTimes(1));
+    const current = imStore.getSessionMapping('owner', RetainedImPlatform.Weixin)!.coworkSessionId;
+    expect(current).not.toBe(old.id);
+    expect(coworkStore.getSession(current)?.claudeSessionId).toBeNull();
+    expect(runtime.continueSession).toHaveBeenCalledWith(current, 'hello', expect.objectContaining({
+      imDeliveryInstruction: expect.stringContaining('MEDIA:./'),
+    }));
+    expect(runtime.startSession).not.toHaveBeenCalled();
+    expect(sendReply).toHaveBeenCalledWith(expect.objectContaining({ text: t('imNewSessionStarted') }));
+    runtime.emit('complete', current);
+    await Promise.all([reset, followUp]);
+  });
+
   test.each(['dingtalk', 'feishu', 'popo', 'wecom', 'qq', 'telegram', 'discord'])('%s shares ordinary groups across bots and preserves each reply route', async platform => {
     const { handler, runtime, pushMessage, sendReply, sessions } = createFixture();
     const group = { platform, chatId: 'room', chatType: 'group' as const, senderId: 'alice', agentId: 'expert' };
@@ -182,7 +277,21 @@ describe('DshImInboundHandler', () => {
     await answer(task, 'first answer');
     await Promise.all([first, second, third]);
     expect(runtime.stopSession).not.toHaveBeenCalled();
-    expect(runtime.continueSession.mock.calls).toEqual([[task, '[alice] second'], [task, '[alice] third']]);
+    const groupTitles: Record<string, string> = {
+      [RetainedImPlatform.Feishu]: '[飞书] group:room',
+      [RetainedImPlatform.WeCom]: '[企微] group:room',
+      [RetainedImPlatform.DingTalk]: '[钉钉] group:room',
+      [RetainedImPlatform.Popo]: '[POPO] group:room',
+      [RetainedImPlatform.QQ]: '[QQ] group:room',
+      [RetainedImPlatform.Telegram]: '[Telegram] group:room',
+      [RetainedImPlatform.Discord]: '[Discord] ch:room',
+    };
+    const options = [{ ...deliveryOptions, imSessionTitle: groupTitles[platform] }];
+    expect(sessions.get(task)?.title).toBe(groupTitles[platform]);
+    expect(runtime.startSession).toHaveBeenCalledWith(task, '[alice] first', expect.objectContaining(options[0]));
+    expect(runtime.continueSession.mock.calls).toEqual([
+      [task, '[alice] second', ...options], [task, '[alice] third', ...options],
+    ]);
     expect(sendReply.mock.calls.map(([reply]) => reply)).toEqual([
       { platform, instanceId: 'a', chatId: 'room', text: 'first answer', replyContext: { message: 'first' } },
       { platform, instanceId: 'b', chatId: 'room', text: '[alice] second', replyContext: { message: 'second' } },
@@ -207,11 +316,15 @@ describe('DshImInboundHandler', () => {
     expect(runtime.stopSession).not.toHaveBeenCalled();
     const [session] = sessions.values();
     expect(session.title).toBe('[POPO] group:8054099');
+    expect(handler.resolvePopoScheduleGroup(session.id, 'current')).toMatchObject({ accountId: 'bot', to: '8054099' });
+    expect(handler.resolvePopoScheduleGroup(session.id, '8072584')).toBeUndefined();
     expect(runtime.startSession).toHaveBeenCalledWith(session.id, '[alice] first', expect.anything());
     runtime.continueSession.mockImplementation(async () => { runtime.emit('complete', session.id); });
     runtime.emit('complete', session.id);
     await Promise.all([first, second, third]);
-    expect(runtime.continueSession.mock.calls).toEqual([[session.id, '[bob] second'], [session.id, '[carol] third']]);
+    const options = { imDeliveryInstruction: expect.stringContaining('lobster_schedule'), imSessionTitle: '[POPO] group:8054099' };
+    expect(runtime.continueSession.mock.calls).toEqual([[session.id, '[bob] second', options], [session.id, '[carol] third', options]]);
+    expect(handler.resolvePopoScheduleGroup(session.id, 'current')).toBeUndefined();
 
     runtime.startSession.mockImplementation(async (id: string) => { runtime.emit('complete', id); });
     await handler.enqueue({ ...group, senderId: 'bob', chatId: '8072584' });
@@ -220,6 +333,103 @@ describe('DshImInboundHandler', () => {
     expect([...sessions.values()].map(row => row.title)).toEqual([
       '[POPO] group:8054099', '[POPO] group:8072584', '[POPO] bob',
     ]);
+  });
+
+  test.each([
+    [RetainedImPlatform.WeCom, '[企微] user123'],
+    [RetainedImPlatform.DingTalk, '[钉钉] user123'],
+    [RetainedImPlatform.Feishu, '[飞书] user123'],
+    [RetainedImPlatform.Popo, '[POPO] user123'],
+    [RetainedImPlatform.QQ, '[QQ] user123'],
+    [RetainedImPlatform.Telegram, '[Telegram] user123'],
+    [RetainedImPlatform.Discord, '[Discord] user123'],
+    [RetainedImPlatform.Weixin, '[微信] Display name'],
+  ])('%s keeps its direct session title across turns', async (platform, title) => {
+    const { handler, runtime, sessions } = createFixture();
+    const complete = async (id: string) => { runtime.emit('complete', id); };
+    runtime.startSession.mockImplementation(complete);
+    runtime.continueSession.mockImplementation(complete);
+    const event = { platform, chatType: ImPeerKind.Direct, chatId: 'cid_private', senderId: 'user123',
+      senderName: 'Display name', text: '你好' };
+    await handler.enqueue(event);
+    const [session] = sessions.values();
+    expect(session.title).toBe(title);
+    expect(runtime.startSession).toHaveBeenCalledWith(session.id, event.text, expect.objectContaining({ imSessionTitle: title }));
+    await handler.enqueue({ ...event, text: '第二条消息' });
+    expect(runtime.continueSession).toHaveBeenCalledWith(session.id, '第二条消息', expect.objectContaining({ imSessionTitle: title }));
+  });
+
+  test.each([RetainedImPlatform.Discord, RetainedImPlatform.Feishu])(
+    '%s preserves a DM title when only the channel address is known',
+    async platform => {
+      const { handler, runtime, sessions } = createFixture();
+      const complete = async (id: string) => { runtime.emit('complete', id); };
+      runtime.startSession.mockImplementation(complete);
+      runtime.continueSession.mockImplementation(complete);
+      const event = { platform, chatType: ImPeerKind.Direct, chatId: 'private-channel', senderName: 'Alice', text: 'hello' };
+      await handler.enqueue(event);
+      const [session] = sessions.values();
+      const prefix = platform === RetainedImPlatform.Discord ? '[Discord]' : '[飞书]';
+      expect(session.title).toBe(`${prefix} Alice`);
+      await handler.enqueue({ ...event, senderId: 'alice-id' });
+      expect(session.title).toBe(`${prefix} alice-id`);
+    },
+  );
+
+  test('keeps the full QQ OpenID when the incoming DM has no nickname', async () => {
+    const { handler, runtime, sessions } = createFixture();
+    runtime.startSession.mockImplementation(async (id: string) => { runtime.emit('complete', id); });
+    const senderId = 'a'.repeat(40);
+    await handler.enqueue({ platform: RetainedImPlatform.QQ, chatType: ImPeerKind.Direct, chatId: senderId,
+      senderId, text: 'hello' });
+    expect([...sessions.values()][0].title).toBe(`[QQ] ${senderId}`);
+  });
+
+  test('uses the POPO account ID for a new bot and repairs its old nickname title on reuse', async () => {
+    const { handler, runtime, sessions } = createFixture();
+    const complete = async (id: string) => { runtime.emit('complete', id); };
+    runtime.startSession.mockImplementation(complete);
+    runtime.continueSession.mockImplementation(complete);
+    const userId = 'alice@example.com';
+    const event = { platform: RetainedImPlatform.Popo, instanceId: 'new-bot', chatType: ImPeerKind.Direct,
+      chatId: userId, senderId: userId, senderName: 'Alice', text: '你好' };
+    await handler.enqueue(event);
+    const [session] = sessions.values();
+    const title = `[POPO] ${userId}`;
+    expect(session.title).toBe(title);
+    session.title = '[POPO] Alice';
+    await handler.enqueue({ ...event, text: '第二条消息' });
+    expect(session.title).toBe(title);
+    expect(runtime.continueSession).toHaveBeenCalledWith(session.id, '第二条消息', expect.objectContaining({ imSessionTitle: title }));
+    session.title = 'My contact';
+    await handler.enqueue(event);
+    expect(session.title).toBe('My contact');
+    expect(sessions.size).toBe(1);
+  });
+
+  test('uses the full Feishu allowlist identity for each DM and keeps the native reply address', async () => {
+    const { handler, runtime, sessions, imStore } = createFixture();
+    runtime.startSession.mockImplementation(async (id: string) => { runtime.emit('complete', id); });
+    runtime.continueSession.mockImplementation(async (id: string) => { runtime.emit('complete', id); });
+    const event = { platform: RetainedImPlatform.Feishu, chatType: ImPeerKind.Direct, senderName: 'Display name', text: '你好a' };
+    const owner = { ...event, chatId: 'oc_owner', senderId: 'ou_' + 'a'.repeat(32) };
+    const guest = { ...event, chatId: 'oc_guest', senderId: 'ou_' + 'b'.repeat(32) };
+    await handler.enqueue(owner);
+    await handler.enqueue(guest);
+    const [first, second] = sessions.values();
+    expect(first.title).toBe(`[飞书] ${owner.senderId}`);
+    expect(second.title).toBe(`[飞书] ${guest.senderId}`);
+    expect(imStore.getSessionMapping('direct:oc_guest', RetainedImPlatform.Feishu)?.coworkSessionId).toBe(second.id);
+
+    first.title = '[飞书] oc_owner';
+    await handler.enqueue({ ...owner, senderName: undefined });
+    expect(first.title).toBe(`[飞书] ${owner.senderId}`);
+    second.title = 'My contact';
+    await handler.enqueue(guest);
+    expect(second.title).toBe('My contact');
+
+    await handler.enqueue({ ...event, chatId: 'oc_other', senderId: 'tenant-user' });
+    expect([...sessions.values()].at(-1)?.title).toBe('[飞书] tenant-user');
   });
 
   test('only the addressed bot can consume a pending group approval', async () => {
@@ -239,7 +449,9 @@ describe('DshImInboundHandler', () => {
     await Promise.all([first, wrongBot]);
     expect(runtime.stopSession).not.toHaveBeenCalled();
     expect(runtime.respondToPermission).toHaveBeenCalledExactlyOnceWith(requestId, { behavior: 'allow' });
-    expect(runtime.continueSession).toHaveBeenCalledWith('cowork-session-1', '[alice] 1');
+    expect(runtime.continueSession).toHaveBeenCalledWith('cowork-session-1', '[alice] 1', {
+      ...deliveryOptions, imSessionTitle: '[钉钉] group:cidRoom',
+    });
   });
 
   test('repairs the generated group title on an existing DSH task and preserves a custom title', async () => {
@@ -271,16 +483,23 @@ describe('DshImInboundHandler', () => {
     });
     await handler.enqueue({ ...event, replyContext: topic('omt_X', 'om_One') });
     await handler.enqueue({ ...event, replyContext: topic('omt_x', 'om_Two') });
+    await handler.enqueue({ ...event, replyContext: topic('om_One', 'om_One') });
+    expect(runtime.continueSession).toHaveBeenLastCalledWith('cowork-session-1', 'hello', {
+      ...deliveryOptions, imSessionTitle: '[飞书] group:oc_Group · omt_X',
+    });
+    coworkStore.updateSession('cowork-session-1', { title: 'Old automatic message title' });
     imStore.getConversationReplyRoute.mockReturnValue({ to: 'oc_Group#__feishu_reply_to=om_One&__feishu_thread_id=omt_X' });
     await handler.enqueue({ ...event, replyContext: topic('om_One', 'om_One') });
     expect(coworkStore.createSession).toHaveBeenCalledTimes(2);
-    expect(runtime.continueSession).toHaveBeenCalledWith('cowork-session-1', 'hello');
+    expect(runtime.continueSession).toHaveBeenLastCalledWith('cowork-session-1', 'hello', {
+      ...deliveryOptions, imSessionTitle: '[飞书] group:oc_Group · omt_X',
+    });
     expect(imStore.getSessionMapping('group:oc_Group:thread:omt_x', 'feishu:bot' as Platform, 'expert')?.coworkSessionId)
       .toBe('cowork-session-2');
     expect(imStore.setConversationReplyRoute).toHaveBeenCalledWith('feishu:bot', 'group:oc_Group:thread:omt_X', {
       channel: 'feishu', accountId: 'bot', to: 'oc_Group#__feishu_reply_to=om_One&__feishu_thread_id=omt_X',
     });
-    expect(sendReply).toHaveBeenCalledTimes(3);
+    expect(sendReply).toHaveBeenCalledTimes(4);
     expect(imStore.setConversationReplyRoute).toHaveBeenLastCalledWith('feishu:bot', 'group:oc_Group:thread:om_One', {
       channel: 'feishu', accountId: 'bot', to: 'oc_Group#__feishu_reply_to=om_One&__feishu_thread_id=omt_X',
     });
@@ -301,13 +520,29 @@ describe('DshImInboundHandler', () => {
       platform: 'feishu', instanceId: '12345678-bot', chatType: 'direct', chatId: 'oc_B',
       senderId: 'ou_A', text: 'recall', replyContext: { messageId: 'wire-message' },
     });
-    expect(runtime.continueSession).toHaveBeenCalledWith(original.id, 'recall');
+    expect(runtime.continueSession).toHaveBeenCalledWith(original.id, 'recall', { ...deliveryOptions, imSessionTitle: '[飞书] ou_A' });
+    expect(coworkStore.getSession(original.id)?.title).toBe('Original DM');
     expect(runtime.startSession).not.toHaveBeenCalled();
     expect(coworkStore.createSession).toHaveBeenCalledTimes(2);
     expect(coworkStore.getSession(split.id)?.messages).toEqual([]);
     expect(sendReply).toHaveBeenCalledWith({
       platform: 'feishu', instanceId: '12345678-bot', chatId: 'oc_B', text: 'recalled', replyContext: { messageId: 'wire-message' },
     });
+  });
+
+  test.each([RetainedImPlatform.WeCom, RetainedImPlatform.Feishu, RetainedImPlatform.DingTalk])('%s routes a first-turn image offer to native file delivery', async platform => {
+    const { handler, runtime, pushMessage, sendReply } = createFixture();
+    runtime.startSession.mockImplementationOnce(async (id: string) => {
+      pushMessage(id, { type: 'assistant', id: 'answer', content: '截图已保存到 `./desktop-shot.png`。' });
+      runtime.emit('complete', id);
+    });
+    await handler.enqueue({ platform, instanceId: 'bot', chatId: 'room', text: '截一张图发给我', chatType: 'direct' });
+    expect(runtime.startSession).toHaveBeenCalledOnce();
+    expect(runtime.continueSession).not.toHaveBeenCalled();
+    expect(sendReply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      platform, chatId: 'room', instanceId: 'bot', workspaceRoot: '/tmp/workspace',
+      text: expect.stringContaining('MEDIA:file:'),
+    }));
   });
 
   test('creates a mapped Cowork session on first Weixin message, filters thinking blocks, and replies with contextToken', async () => {
@@ -335,6 +570,7 @@ describe('DshImInboundHandler', () => {
     await handler.enqueue(parsed!);
 
     expect(runtime.startSession).toHaveBeenCalledWith('cowork-session-1', '你好', {
+      ...deliveryOptions, imSessionTitle: '[微信] 我的微信',
       agentId: 'main',
       workspaceRoot: '/tmp/workspace',
     });
@@ -369,7 +605,9 @@ describe('DshImInboundHandler', () => {
       agentId: 'main',
     });
 
-    expect(runtime.continueSession).toHaveBeenCalledWith('cowork-session-1', '第二条');
+    expect(runtime.continueSession).toHaveBeenCalledWith('cowork-session-1', '第二条', {
+      ...deliveryOptions, imSessionTitle: '[微信] 我的微信',
+    });
     expect(sendReply).toHaveBeenLastCalledWith({
       platform: 'weixin',
       instanceId: 'default',
@@ -494,6 +732,7 @@ describe('DshImInboundHandler', () => {
       sampleRate: 24_000,
     });
     expect(runtime.startSession).toHaveBeenCalledWith('cowork-session-1', '帮我查一下明天的天气', {
+      ...deliveryOptions, imSessionTitle: '[微信] 我的微信',
       agentId: 'main',
       workspaceRoot: '/tmp/workspace',
     });
@@ -550,6 +789,25 @@ describe('DshImInboundHandler', () => {
     expect(runtime.startSession).not.toHaveBeenCalled();
     expect(sendReply).toHaveBeenCalledTimes(2);
     expect(String((sendReply.mock.calls[1]?.[0] as { text?: string })?.text)).toMatch(/^⚠️ /);
+  });
+
+  test('a Weixin ID-only quote includes the original local file in the prompt and desktop message', async () => {
+    const { handler, imStore, runtime, pushMessage } = createFixture();
+    const file = { localPath: '/workspace/notes.txt', name: 'notes.txt', mimeType: 'text/plain' };
+    const key = 'a'.repeat(64);
+    imStore.getWeixinQuotedFiles.mockReturnValue([file]);
+    runtime.startSession.mockImplementationOnce(async (sessionId: string) => {
+      pushMessage(sessionId, { id: 'a1', type: 'assistant', content: 'done' });
+      runtime.emit('complete', sessionId);
+    });
+    const event = parseDshImInboundEvent({
+      platform: 'weixin', chatId: 'peer', text: 'read this', quotedFileKeys: [key, 'invalid'],
+    });
+    expect(event).not.toBeNull();
+    await handler.enqueue(event!);
+    expect(imStore.getWeixinQuotedFiles).toHaveBeenCalledWith('cowork-session-1', [key]);
+    expect(runtime.startSession).toHaveBeenCalledWith('cowork-session-1', expect.stringContaining(file.localPath),
+      expect.objectContaining({ localMediaAttachments: [file] }));
   });
 
   test('forwards Weixin image-only attachments with persisted original localMediaAttachments and empty display text', async () => {

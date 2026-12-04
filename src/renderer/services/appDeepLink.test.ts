@@ -20,6 +20,11 @@ describe('app deep links', () => {
     expect(parseAppDeepLink('lobsterai://view/skills')).toEqual({ kind: 'view', view: 'skills' });
   });
 
+  test('blocks links to the disabled phone connection and device settings', () => {
+    expect(parseAppDeepLink('lobsterai://settings/remoteControl')).toBeNull();
+    expect(parseAppDeepLink('lobsterai://settings/remoteDevices')).toBeNull();
+  });
+
   test('normalizes retired settings tabs to general while keeping email active', () => {
     expect(parseAppDeepLink('lobsterai://settings/email')).toEqual({ kind: 'settings', tab: 'email' });
     expect(parseAppDeepLink('lobsterai://settings/coworkAgentEngine')).toEqual({

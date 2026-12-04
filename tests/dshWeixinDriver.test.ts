@@ -1,4 +1,7 @@
-import { createCipheriv } from 'node:crypto';
+import { createCipheriv, createDecipheriv } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
@@ -150,6 +153,75 @@ describe('DSH WeixinChannelDriver iLink protocol', () => {
     await expect(
       driver.sendMessage({ chatId: 'user@im.wechat', text: 'second' }),
     ).rejects.toThrow('WEIXIN_ACCOUNT_EXPIRED ret=0 errcode=-14');
+  });
+
+  test.each(['截图.png', '周报.pdf'])('uploads and delivers %s to the original chat', async name => {
+    const { WeixinChannelDriver } = await import(DRIVER_PATH);
+    const driver = new WeixinChannelDriver({ config: { botToken: 'unit-test' } });
+    const bytes = Buffer.from('test attachment');
+    const upload = vi.fn()
+      .mockResolvedValueOnce(Response.json({ upload_param: 'a+b' }))
+      .mockResolvedValueOnce(new Response(null, { headers: { 'x-encrypted-param': 'download' } }))
+      .mockResolvedValueOnce(Response.json({ ret: 0 }));
+    vi.stubGlobal('fetch', upload);
+    await driver.sendFile({ chatId: 'peer', replyContext: { contextToken: 'ctx' },
+      file: { name, dataBase64: bytes.toString('base64') } });
+    const [[ticketUrl, ticket], [cdnUrl, cdn], [sendUrl, send]] = upload.mock.calls;
+    const info = JSON.parse(ticket.body);
+    const image = name.endsWith('.png');
+    expect(ticketUrl).toMatch(/getuploadurl$/);
+    expect(info).toMatchObject({ media_type: image ? 1 : 3, to_user_id: 'peer', rawsize: bytes.length });
+    expect(cdnUrl).toContain('encrypted_query_param=a%2Bb');
+    expect(cdn.headers.Authorization).toBeUndefined();
+    const decipher = createDecipheriv('aes-128-ecb', Buffer.from(info.aeskey, 'hex'), null);
+    expect(Buffer.concat([decipher.update(cdn.body), decipher.final()])).toEqual(bytes);
+    expect(sendUrl).toMatch(/sendmessage$/);
+    const media = { encrypt_query_param: 'download', aes_key: Buffer.from(info.aeskey).toString('base64'), encrypt_type: 1 };
+    expect(JSON.parse(send.body).msg).toMatchObject({ to_user_id: 'peer', context_token: 'ctx', item_list: [
+      image ? { type: 2, image_item: { media, mid_size: cdn.body.length } }
+        : { type: 4, file_item: { media, file_name: name, len: String(bytes.length) } },
+    ] });
+  });
+
+  test('restores the exact bot-sent image on a mobile quote after restart when CDN returns 400', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'weixin-sent-images-'));
+    vi.stubEnv('DSH_HOME', home);
+    try {
+      const { WeixinChannelDriver } = await import(DRIVER_PATH);
+      const config = { accountId: 'bot', botToken: 'test' };
+      const png = Buffer.from('89504e470d0a1a0a', 'hex');
+      const upload = vi.fn()
+        .mockResolvedValueOnce(Response.json({ upload_param: 'upload' }))
+        .mockResolvedValueOnce(new Response(null, { headers: { 'x-encrypted-param': 'image-ticket' } }))
+        .mockResolvedValueOnce(Response.json({ ret: 0, message_id: 'original' }));
+      vi.stubGlobal('fetch', upload);
+      await new WeixinChannelDriver({ config }).sendFile({ chatId: 'alice',
+        file: { name: 'sample.png', dataBase64: png.toString('base64') } });
+      const original = JSON.parse(upload.mock.calls[2][1].body).msg.item_list[0];
+      for (const [peer, ref] of [
+        ['alice', { message_item: original }], ['alice', { svr_id: 'original' }], ['bob', { message_item: original }],
+      ] as const) {
+        const stop = new AbortController();
+        const inbound = vi.fn((_event: unknown) => stop.abort());
+        const poll = vi.fn(async (url: string) => url.endsWith('/getupdates')
+          ? Response.json({ msgs: [{ from_user_id: peer, message_id: 'reply',
+              item_list: [{ type: 1, text_item: { text: '这个呢？' }, ref_msg: ref }] }] })
+          : new Response(null, { status: 400 }));
+        vi.stubGlobal('fetch', poll);
+        await new WeixinChannelDriver({ config, onInbound: inbound }).pollLoop(stop.signal);
+        if (peer === 'alice') {
+          expect(inbound).toHaveBeenCalledWith(expect.objectContaining({ attachments: [expect.objectContaining({
+            kind: 'image', mimeType: 'image/png', dataBase64: png.toString('base64'),
+          })] }));
+          expect(poll).toHaveBeenCalledTimes(1);
+        } else {
+          expect(inbound.mock.calls[0][0]).not.toHaveProperty('attachments');
+        }
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   test('pollLoop downloads and AES-decrypts Weixin voice, image, voice_item.text, and quoted text', async () => {
@@ -336,6 +408,55 @@ describe('DSH WeixinChannelDriver iLink protocol', () => {
         },
       ],
     });
+  });
+
+  test('restores ID-only text and image quotes after restart, scoped to the account and sender', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'weixin-quotes-'));
+    vi.stubEnv('DSH_HOME', home);
+    try {
+      const { WeixinChannelDriver } = await import(DRIVER_PATH);
+      const textItem = (text: string) => ({ type: 1, text_item: { text } });
+      const textId = '9807199254740993123';
+      const imageId = '9807199254740993124';
+      const imageUrl = 'https://cdn.example.test/quoted-image';
+      const imageBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      async function receive(accountId: string, peer: string, messages: object[]) {
+        const stop = new AbortController();
+        const onInbound = vi.fn(() => {
+          if (onInbound.mock.calls.length === messages.length) stop.abort();
+        });
+        const driver = new WeixinChannelDriver({ config: { accountId }, onInbound });
+        const wire = JSON.stringify({ msgs: messages.map(msg => ({ from_user_id: peer, ...msg })) })
+          .replaceAll('"' + textId + '"', textId).replaceAll('"' + imageId + '"', imageId);
+        vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+          if (url === imageUrl) return new Response(imageBytes);
+          return new Response(wire);
+        }));
+        await driver.pollLoop(stop.signal);
+        return onInbound.mock.calls;
+      }
+      await receive('bot', 'alice', [
+        { message_id: textId, item_list: [textItem('北京近一周天气如何')] },
+        { message_id: imageId, item_list: [{ type: 2, image_item: { media: { full_url: imageUrl } } }] },
+        { message_id: 'reset', item_list: [textItem('/new')] },
+      ]);
+      const quote = (ref: object) => ({ item_list: [{ ...textItem('再看下这个'), ref_msg: ref }] });
+      const replies = await receive('bot', 'alice', [
+        quote({ svr_id: textId }),
+        quote({ message_item: { type: 0, msg_id: imageId } }),
+      ]);
+      expect(replies[0]).toMatchObject([{ text: '[引用: 北京近一周天气如何]\n再看下这个' }]);
+      expect(replies[1]).toMatchObject([{ text: '再看下这个', attachments: [
+        { kind: 'image', dataBase64: imageBytes.toString('base64') },
+      ] }]);
+      for (const [bot, peer] of [['other-bot', 'alice'], ['bot', 'bob']]) {
+        const [reply] = await receive(bot, peer, [quote({ svr_id: textId })]);
+        expect(reply).toMatchObject([{ text: '再看下这个' }]);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   test('extractInboundAttachments downloads all image items when a Weixin message carries multiple images', async () => {

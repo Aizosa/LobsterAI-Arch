@@ -10,7 +10,6 @@
 // - `McpOAuthManager` (encrypted Remote MCP OAuth 2.1 PKCE token manager)
 // - `DshChannelsBridge` (retained IM platforms via `@lobsterai/dsh-channels`)
 // - Isolated Dual-Track DSH Ecosystem Web View (`BrowserWindow`)
-
 import type Database from 'better-sqlite3';
 import { app, BrowserWindow, safeStorage, session } from 'electron';
 import * as fs from 'fs';
@@ -36,12 +35,13 @@ import {
   DSH_PROFILE_DIR_NAME,
   DSH_SESSION_ID_PREFIX,
   DshHostPhase,
+  DshOpsAction,
   type DshPermissionPreset,
   type DshProgressiveCapability,
   parseDshPermissionPreset,
   WORKSPACES_DIR_NAME,
 } from '../../../shared/dshEngine/hostConstants';
-import { McpIpcChannel } from '../../../shared/mcp/constants';
+import { McpIpcChannel, McpToolStatus } from '../../../shared/mcp/constants';
 import {
   OpenClawEngineErrorCode,
   OpenClawEnginePhase,
@@ -54,6 +54,7 @@ import {
   DshChannelsBridge,
   filterRetainedChannelInstances,
 } from '../../im/dshChannelsBridge';
+import type { ResolvePopoScheduleGroup } from '../../im/popoScheduledDelivery';
 import {
   decodePlainOrBase64McpOAuthToken,
   type McpOAuthFetch,
@@ -77,6 +78,7 @@ import {
   runLegacyOpenClawMigration,
 } from '../../migration/legacyOpenClawMigrator';
 import { backfillLegacySessionsToDshAsync } from '../../migration/legacySessionSeeder';
+import type { AutomationOwnershipPort } from '../../remote/automationOwnership';
 import {
   LobsterScheduler,
   type LobsterSchedulerRunResult,
@@ -90,6 +92,7 @@ import {
   type DshModelSelection,
   DshRuntimeAdapter,
 } from '../agentEngine/dshRuntimeAdapter';
+import { assertAgentSettingsLocalWriteAllowed } from '../agentSettingsConversation/runtime';
 import type { CoworkAttachmentStageService } from '../attachments/coworkAttachmentStageService';
 import { BrowserAnnotationAssetStore } from '../browserAnnotationAssetStore';
 import {
@@ -128,6 +131,7 @@ import {
   type DshWorkspaceSessionRef,
   resolveBundledDshPaths,
 } from './dshHostManager';
+import { classifyMcpTools, type DshMcpToolHealth } from './dshMcpToolStatus';
 import { resolveInitialDshPermissionPreset } from './dshPermissionPresetStorage';
 import type { DshNodeToolchain } from './dshProfileManager';
 import {
@@ -201,11 +205,12 @@ export interface DshBootstrapStartOptions {
 }
 
 export interface DshBootstrapOptions {
+  resolvePopoScheduleGroup?: ResolvePopoScheduleGroup;
   userDataDir: string;
   db: Database.Database;
   skillsDir: string;
   emailConfigDir?: string;
-  coworkStore: DshCoworkStorePort & {
+  coworkStore: DshCoworkStorePort & AutomationOwnershipPort & {
     createSession?: CoworkStore['createSession'];
     addExternalMessage?: DshExternalSyncCoworkStorePort['addMessage'];
     updateExternalSession?: DshExternalSyncCoworkStorePort['updateSession'];
@@ -216,6 +221,7 @@ export interface DshBootstrapOptions {
     prepareScheduledTaskSession?: CoworkStore['prepareScheduledTaskSession'];
     getScheduledRunSummary?: CoworkStore['getScheduledRunSummary'];
   };
+  reconcileSession?: (sessionId: string) => Promise<boolean>;
   getDefaultCwd: (agentId?: string) => string;
   getMemoryEnabled?: () => boolean;
   waitForMcpConnections?: (signal: AbortSignal) => Promise<void>;
@@ -223,6 +229,8 @@ export interface DshBootstrapOptions {
     sessionId: string,
     override?: string | null,
     thinkingLevelOverride?: string | null,
+    persistPresetBinding?: boolean | (() => void),
+    clearStoredModel?: boolean,
   ) => Promise<DshModelSelection | null> | DshModelSelection | null;
   resolveAllowedSkillIds?: (
     sessionId: string,
@@ -582,6 +590,7 @@ export class DshBootstrap {
   private lastInitialConfigSyncFn: DshInitialConfigSyncFn | null = null;
   private lifecycleGeneration = 0;
   private startupBlockStatus: DshCompatEngineStatus | null = null;
+  private mcpNamesById = new Map<string, string>();
   private lastMcpServerRecords: LobsterMcpServerRecord[] = [];
   private lastNeedsReauthMcpKey = '';
   private readonly mcpOAuthRefreshScheduler: McpOAuthRefreshScheduler;
@@ -684,6 +693,13 @@ export class DshBootstrap {
 
     this.subagentSessions = new DshSubagentSessions(options.db, this.hostManager,
       id => options.coworkStore.getSession(id, Number.MAX_SAFE_INTEGER)?.messages ?? []);
+    this.hostManager.setRemoteToolGuard((sessionId, requestId, agentId, nativeId) => {
+      const child = nativeId ? this.subagentSessions.getRemoteBinding(nativeId) : undefined;
+      if (child && (child.targetAgentId !== agentId || child.remoteRequestId !== requestId || child.rootCoworkSessionId !== sessionId)) {
+        throw new Error('Delegated tool binding changed');
+      }
+      this.runtimeAdapter.assertRemoteDelegation(sessionId, requestId, agentId, child?.parentDshSessionId ?? nativeId);
+    });
     this.sideChatStore = new CoworkSideChatStore(options.db);
     this.sideChatStore.resetRunningStatusesOnStartup();
     this.sideChatManager = new DshSideChatManager({
@@ -705,7 +721,12 @@ export class DshBootstrap {
         this.subagentSessions.deleteAgentBinding(request.childSessionId);
         return;
       }
+      assertAgentSettingsLocalWriteAllowed(request.targetAgentId);
+      if (request.remoteRequestId) this.runtimeAdapter.assertRemoteDelegation(
+        request.rootCoworkSessionId, request.remoteRequestId, request.targetAgentId, request.parentDshSessionId,
+      );
       this.subagentSessions.recordAgentBinding({
+        remoteRequestId: request.remoteRequestId,
         childSessionId: request.childSessionId,
         parentDshSessionId: request.parentDshSessionId,
         rootCoworkSessionId: request.rootCoworkSessionId,
@@ -846,6 +867,9 @@ export class DshBootstrap {
           emitError: (sessionId, error) => {
             this.runtimeAdapter.emit('error', sessionId, error);
           },
+          emitExternalRunTerminated: (sessionId, status) => {
+            this.runtimeAdapter.emit('runTermination', sessionId, '', status);
+          },
           notifySessionsChanged: (sessionIds) => {
             this.broadcastSessionsChanged(sessionIds);
           },
@@ -873,6 +897,7 @@ export class DshBootstrap {
 
     this.scheduler = new LobsterScheduler({
       db: options.db,
+      ownership: options.coworkStore,
       executor: (task, signal, runId) => this.executeScheduledTask(task, signal, runId),
     });
 
@@ -891,6 +916,7 @@ export class DshBootstrap {
       onScheduleMutated: () => {
         this.broadcastScheduledTaskEvent(ScheduledTaskIpc.Refresh);
       },
+      resolvePopoScheduleGroup: options.resolvePopoScheduleGroup,
       allowRules: combinedAllowRules,
       toolProviders: options.toolProviders,
     });
@@ -1048,6 +1074,7 @@ export class DshBootstrap {
   async setPermissionPreset(
     preset: DshPermissionPreset,
     sessionId?: string,
+    checkAccess?: () => void,
   ): Promise<{ preset: DshPermissionPreset; defaultPreset: DshPermissionPreset }> {
     const validated = parseDshPermissionPreset(preset);
     if (!validated) {
@@ -1062,7 +1089,7 @@ export class DshBootstrap {
       this.defaultPermissionPreset = validated;
       this.kvStorage.set(DSH_PERMISSION_PRESET_KV_KEY, validated);
     }
-    await this.runtimeAdapter.setSessionPermissionPreset(validated, normalizedSessionId);
+    await this.runtimeAdapter.setSessionPermissionPreset(validated, normalizedSessionId, checkAccess);
     return this.getPermissionPreset(normalizedSessionId);
   }
 
@@ -1173,7 +1200,10 @@ export class DshBootstrap {
       ?? this.runtimeAdapter.resolveExistingDshSessionId(coworkSessionId);
     if (!dshSessionId) return;
     try {
-      void this.hostManager.getClient().renameSession(dshSessionId, trimmedTitle).catch((): void => undefined);
+      const client = this.hostManager.getClient();
+      const rename = () => client.renameSession(dshSessionId, trimmedTitle);
+      const request = this.externalSessionSync?.syncLocalTitle(coworkSessionId, dshSessionId, rename) ?? rename();
+      void request.catch((): void => undefined);
     } catch {
       // Best-effort title sync when client is transitioning.
     }
@@ -1241,16 +1271,31 @@ export class DshBootstrap {
     }
   }
 
+  async getMcpToolStatus(serverId: string): Promise<McpToolStatus> {
+    const name = this.mcpNamesById.get(serverId);
+    if (!name || !this.hostManager.isReady()) return McpToolStatus.Unavailable;
+    try {
+      const health = await this.hostManager.getClient().callOps<{
+        mcpServers: Array<{ name: string; configured: boolean; status?: DshMcpToolHealth }>;
+      }>(DshOpsAction.Health, undefined, AbortSignal.timeout(3000));
+      const server = health.mcpServers.find(item => item.name === name && item.configured);
+      return this.mcpNamesById.get(serverId) === name ? classifyMcpTools(server?.status) : McpToolStatus.Unavailable;
+    } catch {
+      return McpToolStatus.Unavailable;
+    }
+  }
+
   async syncMcpServersOnly(reason: string): Promise<{
     success: boolean;
     needsReauthIds: string[];
     error?: string;
   }> {
     try {
-      const { servers, needsReauthIds } = await buildDshMcpServerSpecs(
+      const { servers, needsReauthIds, namesById } = await buildDshMcpServerSpecs(
         this.lastMcpServerRecords,
         this.mcpOAuthManager,
       );
+      this.mcpNamesById = namesById;
       const mcpSyncResult = await this.hostManager.syncMcpServers(servers);
       if (mcpSyncResult && typeof mcpSyncResult === 'object') {
         if (mcpSyncResult.available === false) {
@@ -1646,10 +1691,11 @@ export class DshBootstrap {
         const immediateMcpRecords = hasOAuthMcp
           ? input.mcpServers.filter((s) => !s.oauthEnabled)
           : input.mcpServers;
-        const { servers: immediateMcpServers } = await buildDshMcpServerSpecs(
+        const { servers: immediateMcpServers, namesById } = await buildDshMcpServerSpecs(
           immediateMcpRecords,
           this.mcpOAuthManager,
         );
+        this.mcpNamesById = namesById;
         coreSyncTasks.push(
           this.hostManager.syncMcpServers(immediateMcpServers, { deferSseWait: true }).then((mcpSyncResult) => {
             if (mcpSyncResult && typeof mcpSyncResult === 'object') {
@@ -1695,6 +1741,7 @@ export class DshBootstrap {
         input.mcpServers,
         this.mcpOAuthManager,
       );
+      this.mcpNamesById = mcpSpecResult.namesById;
       needsReauthIds = mcpSpecResult.needsReauthIds;
       const waitForServerName = options.waitForMcpServerId !== undefined
         ? mcpSpecResult.namesById.get(options.waitForMcpServerId)
@@ -1822,6 +1869,7 @@ export class DshBootstrap {
       {
         hostManager: this.hostManager,
         runtimeAdapter: this.runtimeAdapter,
+        reconcileSession: this.options.reconcileSession,
         coworkStore: this.options.coworkStore,
         getDefaultCwd: this.options.getDefaultCwd,
         channelsBridge: this.channelsBridge,
