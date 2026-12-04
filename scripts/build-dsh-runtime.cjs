@@ -415,6 +415,43 @@ if (firstInstall.status !== 0) {
   runOrFail('npm', [...installArgs, '--legacy-peer-deps'], { cwd: outDir, env: installEnv }, 'npm install (legacy peer deps)');
 }
 
+// [4.5/7] Write the Electron-safe sharp native over the @img platform packages.
+// The overrides above swap the `sharp` JS, but sharp's loader resolves
+// `@img/sharp-linux-x64` (and its sibling libvips package) before the patched
+// package's own copy — installing only the override leaves the stock addon and
+// libvips mapped, and the host still SIGSEGVs on the first image decode
+// (verified from the core's NT_FILE list). The patched addon's RPATH is
+// $ORIGIN, so libvips must sit next to it in @img/sharp-linux-x64/lib too.
+if (target.platform === 'linux' && target.arch === 'x64') {
+  const packDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sharp-electron-'));
+  try {
+    runOrFail('npm', ['pack', '@janhapke/sharp-electron@0.35.4-electron.1', '--pack-destination', packDir],
+      { cwd: outDir, env: installEnv }, 'npm pack @janhapke/sharp-electron');
+    const tgz = fs.readdirSync(packDir).find((name) => name.endsWith('.tgz'));
+    if (!tgz) throw new Error('sharp-electron tarball missing after npm pack');
+    runOrFail('tar', ['-xzf', path.join(packDir, tgz), '-C', packDir], { cwd: packDir }, 'extract sharp-electron');
+    const releaseDir = path.join(packDir, 'package', 'linux-x64', 'sharp', 'src', 'build', 'Release');
+    const patchedNode = path.join(releaseDir, 'sharp-linux-x64-0.35.4.node');
+    const patchedVips = path.join(releaseDir, 'libvips-cpp.so.8.18.6');
+    const imgNodeDir = path.join(outDir, 'node_modules', '@img', 'sharp-linux-x64', 'lib');
+    const imgVipsDir = path.join(outDir, 'node_modules', '@img', 'sharp-libvips-linux-x64', 'lib');
+    const writeOver = (dir, predicate, source, label) => {
+      const existing = fs.readdirSync(dir).find(predicate);
+      if (!existing) {
+        warn(`sharp-electron: no ${label} found in ${dir}`);
+        return;
+      }
+      fs.copyFileSync(source, path.join(dir, existing));
+      console.log(`[sharp-electron] ${label} -> ${path.join(dir, existing)}`);
+    };
+    writeOver(imgNodeDir, (name) => /^sharp-linux-x64-.*\.node$/.test(name), patchedNode, 'addon');
+    writeOver(imgNodeDir, (name) => /^libvips-cpp\.so/.test(name), patchedVips, 'libvips (rpath)');
+    writeOver(imgVipsDir, (name) => /^libvips-cpp\.so/.test(name), patchedVips, 'libvips');
+  } finally {
+    fs.rmSync(packDir, { recursive: true, force: true });
+  }
+}
+
 // [5/7] Bundle the pinned pnpm. `dsh web` started directly hands pnpm
 // operations to `pnpm` on PATH, which GUI-launched apps do not have; the app
 // passes this copy to dsh's runCli({ packageManager }) instead. pnpm publishes
