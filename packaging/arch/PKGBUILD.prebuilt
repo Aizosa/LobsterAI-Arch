@@ -7,7 +7,7 @@
 # code path (same desktop file, same icon layout, same dirsize() override).
 pkgname=lobsterai-bin
 pkgver=__PKGVER__
-pkgrel=2
+pkgrel=3
 pkgdesc='All-scenario office assistant Agent for Arch'
 arch=('x86_64')
 # Private local build, not distributed, not licensed to anyone.

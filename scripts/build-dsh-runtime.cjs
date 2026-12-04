@@ -378,6 +378,18 @@ const runtimePkg = JSON.parse(fs.readFileSync(runtimePkgPath, 'utf8'));
 delete runtimePkg.devDependencies;
 delete runtimePkg.scripts;
 if (sharedZodVersion) runtimePkg.dependencies.zod = sharedZodVersion;
+// Electron's Linux binary dynamically links the system glib, while sharp's
+// bundled libvips exports its own copy of the same g_* symbols. Two glibs in
+// one process corrupt each other and the first real (compressed) image decode
+// SIGSEGVs in the libuv worker thread — si_addr=0x0, stack top g_object_unref
+// (electron/electron#46323, still open). Swap in the linker-level patched
+// build so image paths (media generation, thumbnails) stop killing the host.
+if (target.platform === 'linux') {
+  runtimePkg.overrides = {
+    ...(runtimePkg.overrides || {}),
+    sharp: 'npm:@janhapke/sharp-electron@0.35.4-electron.1',
+  };
+}
 fs.writeFileSync(runtimePkgPath, `${JSON.stringify(runtimePkg, null, 2)}\n`);
 
 // [4/7] Install production dependencies scoped to the target platform/arch so
