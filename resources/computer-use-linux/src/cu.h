@@ -357,4 +357,10 @@ bool cu_x11_activate(unsigned long x11_window);
 /* Raised by the real-Escape watcher: aborts the current turn. */
 extern volatile bool g_cu_user_cancelled;
 
+/*
+ * Seals the Wayland protocol description tables (glibc 2.43+ mseal(); no-op
+ * when the libc or kernel does not provide it).
+ */
+void cu_seal_protocol_tables(void);
+
 #endif /* LOBSTER_CU_H */

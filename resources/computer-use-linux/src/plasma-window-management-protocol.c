@@ -9,6 +9,8 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <unistd.h>
+#include <sys/mman.h>
 #include "wayland-util.h"
 
 #ifndef __has_attribute
@@ -156,4 +158,30 @@ WL_PRIVATE const struct wl_interface org_kde_plasma_stacking_order_interface = {
 	0, NULL,
 	2, org_kde_plasma_stacking_order_events,
 };
+
+/*
+ * Hand-written addition on top of the wayland-scanner output — keep it when
+ * regenerating this file (the generator only rewrites the tables above).
+ *
+ * Seal the protocol description tables so that, once the helper has started,
+ * mprotect()/munmap() over their pages fail with EPERM: a compromised
+ * co-resident process can no longer rewrite the interface and message
+ * descriptions the helper parses Wayland traffic with. mseal() is the glibc
+ * 2.43 wrapper around the Linux 6.10 seal syscall; kernel or libc without it
+ * leaves mseal NULL or returns ENOSYS and the helper just keeps working.
+ */
+extern int mseal(void *addr, size_t len, unsigned long flags) __attribute__((weak));
+
+void cu_seal_protocol_tables(void) {
+	if (mseal == NULL) return;
+	long page = sysconf(_SC_PAGESIZE);
+	if (page <= 0) return;
+	uintptr_t start = (uintptr_t)plasma_window_management_types;
+	uintptr_t end = (uintptr_t)org_kde_plasma_stacking_order_events
+	              + sizeof(org_kde_plasma_stacking_order_events);
+	uintptr_t base = start & ~((uintptr_t)page - 1);
+	size_t span = end - base;
+	size_t len = (span + (size_t)page - 1) & ~((size_t)page - 1);
+	(void)mseal((void *)base, len, 0);
+}
 

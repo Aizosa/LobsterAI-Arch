@@ -12,6 +12,10 @@ pkgdesc='All-scenario office assistant Agent for Arch'
 arch=('x86_64')
 # Private local build, not distributed, not licensed to anyone.
 depends=('gtk3' 'nss' 'libxss' 'libxtst' 'libdrm' 'mesa' 'alsa-lib' 'libcups' 'libpulse' 'libnotify' 'libsecret' 'xdg-utils' 'libxkbcommon' 'wayland')
+optdepends=(
+  'libreoffice-fresh: xlsx recalculation and pptx thumbnail/PDF export'
+  'poppler: pdf text extraction'
+)
 options=('!strip' '!debug')
 
 # $srcdir is only defined inside build()/package(): makepkg sources this file

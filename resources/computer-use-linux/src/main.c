@@ -586,6 +586,9 @@ int main(int argc, char **argv) {
   /* stdout is the protocol channel; keep it unbuffered and clean. */
   setvbuf(stdout, NULL, _IOLBF, 0);
 
+  /* Harden the protocol tables before any RPC is served. */
+  cu_seal_protocol_tables();
+
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--version") == 0) {
       fprintf(stdout, "{\"version\":\"1.0.0\",\"platform\":\"linux\"}\n");
