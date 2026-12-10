@@ -714,7 +714,7 @@ export default function ImageEditor({
   const fallbackSrc = getImageArtifactSrc(artifact);
   const platform = window.electron?.platform;
   const topBarClass = `pointer-events-none absolute inset-x-0 top-0 z-20 flex items-start gap-2 p-3 ${
-    isStudio ? `draggable ${platform === 'darwin' ? MAC_TRAFFIC_LIGHT_WIDE_INSET_CLASS : ''} ${platform === 'win32' ? 'pr-[150px]' : ''}` : ''}`;
+    isStudio ? `draggable ${platform === 'darwin' ? MAC_TRAFFIC_LIGHT_WIDE_INSET_CLASS : ''} ${platform === 'win32' || platform === 'linux' ? 'pr-[150px]' : ''}` : ''}`;
   const galleryCounter = canNavigateGallery && galleryArtifacts && (
     <span className="shrink-0 rounded-md bg-black/[0.05] px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-secondary dark:bg-white/[0.08]">
       {galleryIndex + 1} / {galleryArtifacts.length}
@@ -783,7 +783,7 @@ export default function ImageEditor({
     </div>
   );
   if (initialFailed) return <div ref={root} className="relative flex h-full flex-col bg-background text-foreground">
-    <div className={`flex items-center gap-2 px-4 py-2 ${isStudio ? `draggable ${platform === 'darwin' ? MAC_TRAFFIC_LIGHT_WIDE_INSET_CLASS : ''} ${platform === 'win32' ? 'pr-[150px]' : ''}` : ''}`}>
+    <div className={`flex items-center gap-2 px-4 py-2 ${isStudio ? `draggable ${platform === 'darwin' ? MAC_TRAFFIC_LIGHT_WIDE_INSET_CLASS : ''} ${platform === 'win32' || platform === 'linux' ? 'pr-[150px]' : ''}` : ''}`}>
       {isStudio && <span className="max-w-[260px] truncate text-sm font-medium" title={artifact.title}>{artifact.title}</span>}
       {galleryCounter}
       <p className="min-w-0 flex-1 truncate text-xs text-muted">{error || t('imageEditUnsupported')}</p>
