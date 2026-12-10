@@ -399,7 +399,7 @@
     "deleteAppDataOnUninstall": false,
     "include": "scripts/nsis-installer.nsh"
   },
-  "electronVersion": "43.5.0",
+  "electronVersion": "43.4.1",
   "npmRebuild": false,
   "includeSubNodeModules": true,
   "asarUnpack": [
