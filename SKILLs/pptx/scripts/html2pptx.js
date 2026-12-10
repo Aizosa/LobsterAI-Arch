@@ -25,7 +25,7 @@
  *   { slide, placeholders } where placeholders is an array of { id, x, y, w, h }
  */
 
-const { chromium } = require('playwright');
+const launchHeadlessBrowser = require('./launchHeadlessBrowser');
 const path = require('path');
 const sharp = require('sharp');
 
@@ -893,29 +893,6 @@ async function extractSlideData(page) {
   });
 }
 
-/**
- * Launches the browser used to render a slide.
- *
- * System Chrome comes first on every platform. It is what the macOS path has always used, and it
- * means the skill works on a machine where playwright's own browser was never downloaded - roughly
- * 300 MB that the app does not ship. Only when no Chrome is installed does it fall back to
- * playwright's bundled Chromium, which must then have been fetched with
- * `npx playwright install chromium`.
- *
- * Any launch failure is treated as "no Chrome here": a genuine problem with Chrome (a broken
- * profile, a missing shared library) fails the fallback as well and surfaces from there, so nothing
- * is swallowed.
- */
-async function launchBrowser(launchOptions) {
-  try {
-    return await chromium.launch({ ...launchOptions, channel: 'chrome' });
-  } catch (error) {
-    const reason = String(error && error.message).split('\n')[0];
-    console.warn(`[html2pptx] System Chrome unavailable (${reason}); falling back to playwright's bundled Chromium`);
-    return chromium.launch(launchOptions);
-  }
-}
-
 async function html2pptx(htmlFile, pres, options = {}) {
   const {
     tmpDir = process.env.TMPDIR || '/tmp',
@@ -923,17 +900,16 @@ async function html2pptx(htmlFile, pres, options = {}) {
   } = options;
 
   try {
-    const launchOptions = { env: { TMPDIR: tmpDir } };
-    const browser = await launchBrowser(launchOptions);
-
     let bodyDimensions;
     let slideData;
 
     const filePath = path.isAbsolute(htmlFile) ? htmlFile : path.join(process.cwd(), htmlFile);
     const validationErrors = [];
 
+    const browser = options.browser || await launchHeadlessBrowser({ env: { TMPDIR: tmpDir } });
+    let page;
     try {
-      const page = await browser.newPage();
+      page = await browser.newPage();
       page.on('console', (msg) => {
         // Log the message text to your test runner's console
         console.log(`Browser console: ${msg.text()}`);
@@ -950,7 +926,8 @@ async function html2pptx(htmlFile, pres, options = {}) {
 
       slideData = await extractSlideData(page);
     } finally {
-      await browser.close();
+      if (options.browser) await page?.close();
+      else await browser.close();
     }
 
     // Collect all validation errors
@@ -995,3 +972,4 @@ async function html2pptx(htmlFile, pres, options = {}) {
 }
 
 module.exports = html2pptx;
+module.exports.launchHeadlessBrowser = launchHeadlessBrowser;
