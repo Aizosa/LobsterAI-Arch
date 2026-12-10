@@ -12,7 +12,7 @@
 
 CC      ?= cc
 PKGS     = atspi-2 json-glib-1.0 cairo glib-2.0 gobject-2.0 gio-2.0 gio-unix-2.0
-CFLAGS  ?= -O2 -g -Wall -Wextra -Wno-unused-parameter -std=gnu11
+CFLAGS  ?= -O2 -g -march=x86-64-v3 -Wall -Wextra -Wno-unused-parameter -std=gnu11
 CFLAGS  += $(shell pkg-config --cflags $(PKGS))
 LDLIBS  += $(shell pkg-config --libs $(PKGS))
 

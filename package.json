@@ -94,7 +94,8 @@
     "fix:mac-icon": "bash scripts/fix-mac-icon-display.sh",
     "verify:word-licenses": "node scripts/word-third-party-notices.cjs",
     "verify:sheet-licenses": "node scripts/sheet-third-party-notices.cjs",
-    "build:computer-use-linux": "node scripts/build-computer-use-linux.cjs"
+    "build:computer-use-linux": "node scripts/build-computer-use-linux.cjs",
+    "build:platform-hardening": "node scripts/build-platform-hardening.cjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.27.1",

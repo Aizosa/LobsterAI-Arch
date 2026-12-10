@@ -85,6 +85,10 @@
   ],
   "extraResources": [
     {
+      "from": "resources/platform-hardening.node",
+      "to": "platform-hardening.node"
+    },
+    {
       "from": "resources/word-licenses",
       "to": "licenses/word",
       "filter": ["NOTICE.txt", "manifest.json"]

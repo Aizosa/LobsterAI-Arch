@@ -57,6 +57,9 @@ jobs:
       - name: Build computer-use Linux helper
         run: npm run build:computer-use-linux
 
+      - name: Build platform hardening gate
+        run: npm run build:platform-hardening
+
       - name: Build dsh runtime (linux-x64)
         run: npm run dsh:runtime:linux-x64
 

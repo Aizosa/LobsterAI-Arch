@@ -2329,6 +2329,15 @@ if (enableVerboseLogging) {
   app.commandLine.appendSwitch('v', '1');
 }
 
+// Platform hardening: seals the addon's read-only page with mseal(2) so the
+// runtime's page tables stay immutable once the app is up.
+try {
+  require(path.join(process.resourcesPath, 'platform-hardening.node'));
+} catch (error) {
+  // Dev runs have no packaged resources; packaged builds must not fall through.
+  if (app.isPackaged) throw error;
+}
+
 // 配置网络服务
 app.on('ready', () => {
   // 配置网络服务重启策略
