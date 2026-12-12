@@ -98,10 +98,12 @@
     "build:platform-hardening": "node scripts/build-platform-hardening.cjs"
   },
   "dependencies": {
+    "@homebridge/dbus-native": "^0.7.9",
     "@modelcontextprotocol/sdk": "^1.27.1",
     "better-sqlite3": "^13.0.3",
     "bufferutil": "^4.1.0",
     "cheerio": "^1.2.0",
+    "dbus-next": "^0.10.2",
     "koffi": "^3.3.2",
     "npm": "^11.11.0",
     "playwright-core": "1.65.1",

@@ -1,4 +1,5 @@
 import { app, BrowserWindow, Menu, nativeImage, Tray } from 'electron';
+import { startStatusNotifier } from './sniTray';
 import path from 'path';
 
 import { AppIpcChannel } from '../shared/app/constants';
@@ -147,8 +148,46 @@ function buildContextMenu(getWindow: () => BrowserWindow | null): Menu {
   ]);
 }
 
+// KDE Plasma 6 and other modern shells only accept the SNI protocol; Electron's
+// built-in Linux tray speaks XEmbed and never shows an icon there. On Linux we
+// drive a DBus StatusNotifierItem instead and hand the rest of this module a
+// Tray-shaped facade, so setContextMenu/on()/destroy keep working.
+function createSniTray(getWindow: () => BrowserWindow | null): Tray {
+  const handle = startStatusNotifier({
+    iconName: 'lobsterai-bin',
+    title: resolveTrayTooltip(),
+    onClick: () => {
+      if (trayReminder.count > 0) {
+        trayReminder.onClick?.();
+        return;
+      }
+      const win = getWindow();
+      if (!win || win.isDestroyed()) return;
+      if (!win.isVisible()) win.show();
+      if (!win.isFocused()) win.focus();
+    },
+    onContextMenu: (x, y) => {
+      if (contextMenu) contextMenu.popup({ x: Math.round(x), y: Math.round(y) });
+    },
+  });
+
+  const facade = {
+    setToolTip: (text: string) => handle.setTitle(text),
+    setContextMenu: (menu: Menu) => { contextMenu = menu; },
+    popUpContextMenu: (menu: Menu) => menu.popup(),
+    on: () => {},
+    removeListener: () => {},
+    destroy: () => handle.destroy(),
+  };
+  tray = facade as unknown as Tray;
+  return tray;
+}
+
 export function createTray(getWindow: () => BrowserWindow | null, actions?: TrayCompanionActions): Tray {
   companionActions = actions ?? companionActions;
+  if (process.platform === 'linux') {
+    return createSniTray(getWindow);
+  }
   if (tray) {
     updateTrayMenu(getWindow);
     return tray;
