@@ -45,6 +45,12 @@ jobs:
         with:
           node-version: '24'
 
+      # node-gyp needs a Python whose distutils/setuptools exists; the Arch
+      # container ships 3.14 which node-gyp 10 refuses.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
       - name: Pin npm and pnpm to engine-compatible versions
         run: npm install -g npm@11.21.3 pnpm@12.1.0 node-gyp@10.3.1
 
