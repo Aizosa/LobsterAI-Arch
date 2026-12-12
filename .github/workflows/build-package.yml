@@ -57,7 +57,10 @@ jobs:
       # npm runs lifecycle scripts with its bundled node-gyp (7.1.2), which
       # cannot build better-sqlite3 on Node 24. Point npm at the pinned one.
       - name: Use the pinned node-gyp for native builds
-        run: npm config set node_gyp "$(command -v node-gyp)"
+        run: |
+          GYP="$(npm root -g)/node-gyp/bin/node-gyp.js"
+          test -f "$GYP"
+          npm config set node_gyp "$GYP"
 
       - name: Show tool versions
         run: node -v && npm -v && pnpm -v
