@@ -2337,10 +2337,10 @@ if (enableVerboseLogging) {
 
 // Chromium's Linux password store falls back to `basic` (plaintext) unless it
 // detects GNOME, so safeStorage reports encryption unavailable on KDE even
-// though a Secret Service provider (KWallet) is running. libsecret speaks the
-// standard Secret Service protocol, which KWallet implements.
+// though a Secret Service provider (KWallet) is running. Pin the native KDE
+// backend so credentials go straight into KWallet.
 if (process.platform === 'linux') {
-  app.commandLine.appendSwitch('password-store', 'gnome-libsecret');
+  app.commandLine.appendSwitch('password-store', 'kwallet6');
 }
 
 // Platform hardening: seals the addon's read-only page with mseal(2) so the
