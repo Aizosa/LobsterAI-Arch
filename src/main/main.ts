@@ -2341,6 +2341,10 @@ if (enableVerboseLogging) {
 // backend so credentials go straight into KWallet.
 if (process.platform === 'linux') {
   app.commandLine.appendSwitch('password-store', 'kwallet6');
+  // Some /dev/shm setups (usrquota mounts, hardened tmpfs) make Chromium's
+  // shared-memory regions fail inside renderers ("incorrect permissions on
+  // /dev/shm" FATAL, SIGTRAP). Fall back to /tmp instead.
+  app.commandLine.appendSwitch('disable-dev-shm-usage');
 }
 
 // Platform hardening: seals the addon's read-only page with mseal(2) so the
