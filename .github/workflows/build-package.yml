@@ -52,21 +52,22 @@ jobs:
           python-version: '3.13'
 
       - name: Pin npm and pnpm to engine-compatible versions
-        run: npm install -g npm@11.21.3 pnpm@12.1.0 node-gyp@10.3.1
-
-      # npm runs lifecycle scripts with its bundled node-gyp (7.1.2), which
-      # cannot build better-sqlite3 on Node 24. Point npm at the pinned one.
-      - name: Use the pinned node-gyp for native builds
-        run: |
-          GYP="$(npm root -g)/node-gyp/bin/node-gyp.js"
-          test -f "$GYP"
-          npm config set node_gyp "$GYP"
+        run: npm install -g npm@11.21.3 pnpm@12.1.0
 
       - name: Show tool versions
         run: node -v && npm -v && pnpm -v
 
+      # npm must not run lifecycle scripts with the system node-gyp (7.1.2),
+      # which cannot build on Node 24. Install deps without scripts, add a
+      # modern node-gyp locally, then rebuild only the native packages.
       - name: Install dependencies
-        run: npm install --no-audit --no-fund
+        run: |
+          npm install --ignore-scripts --no-audit --no-fund
+          npm install --no-save --ignore-scripts --no-audit --no-fund node-gyp@10.3.1
+          npm config set node_gyp "$(pwd)/node_modules/node-gyp/bin/node-gyp.js"
+          test -f node_modules/node-gyp/bin/node-gyp.js
+          npm rebuild better-sqlite3
+          npm rebuild koffi
 
       - name: Build computer-use Linux helper
         run: npm run build:computer-use-linux
