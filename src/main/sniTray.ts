@@ -46,8 +46,8 @@ export function startStatusNotifier(options: StatusNotifierOptions): StatusNotif
     get Category() { return 'ApplicationStatus'; }
     get IconName() { return options.iconName; }
     get IconThemePath() { return ''; }
-    get IconPixmap() { return []; }
-    get ToolTip() { return ['', [], title, '']; }
+    get IconPixmap(): any[] { return []; }
+    get ToolTip(): [string, any[], string, string] { return ['', [], title, '']; }
     get ItemIsMenu() { return false; }
     get WindowId() { return 0; }
     Activate(_x: number, _y: number) { options.onClick(); }
