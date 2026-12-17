@@ -5,12 +5,11 @@ import path from 'node:path';
 
 import { app } from 'electron';
 
-import { RemoteInitializationFailure } from '../../shared/remote/constants';
-import { RemoteIdentityError } from './installationIdentity';
-
 /** Only conventional local backups of this app's profile, never browser or other application profiles. */
 export async function probeRemoteProfile(userData: string, bytes: Buffer[]): Promise<string[] | null> {
-  if (process.platform !== 'win32') throw new RemoteIdentityError(RemoteInitializationFailure.IdentityUnreadable);
+  // The probe looks for Windows Chromium profile backups (Local State.bak/.old);
+  // other platforms have no such concept, so recovery simply skips it.
+  if (process.platform !== 'win32') return null;
   const candidates = [path.join(userData, 'Local State.bak'), path.join(userData, 'Local State.old')];
   const parent = path.dirname(userData);
   const prefix = path.basename(userData).toLowerCase();

@@ -2345,6 +2345,10 @@ if (process.platform === 'linux') {
   // shared-memory regions fail inside renderers ("incorrect permissions on
   // /dev/shm" FATAL, SIGTRAP). Fall back to /tmp instead.
   app.commandLine.appendSwitch('disable-dev-shm-usage');
+  // Intel i915 + XWayland occasionally kills the GPU process; after repeated
+  // crashes Chromium aborts with "GPU process isn't usable. Goodbye.".
+  // Software compositing keeps the GPU process out of the compositor path.
+  app.commandLine.appendSwitch('disable-gpu-compositing');
 }
 
 // Platform hardening: seals the addon's read-only page with mseal(2) so the
