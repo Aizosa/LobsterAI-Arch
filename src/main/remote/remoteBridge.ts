@@ -2117,6 +2117,29 @@ export class RemoteBridge {
     const target = parseRemoteSyncTarget(result.syncTarget);
     if (stableJson(target) !== stableJson(this.discoveredTarget)) throw new RemoteSyncStateError('Registration data identity does not match discovery');
     if (target) result.syncTarget = target;
+    // The local device identity can be rotated (for example after secure storage
+    // is re-encrypted); the server then issues a new deviceId while the active
+    // sync target still records the previous one, so activation keeps failing
+    // with "Synchronization target device or owner changed". Swap in a
+    // registration identity carrying a registration scope so the next cycle
+    // takes the replacement path (archives old transport state, re-binds rows).
+    const activeForReplace = this.owner ? this.targets.active(this.owner) : null;
+    if (target && activeForReplace && activeForReplace.deviceId !== result.deviceId
+      && !this.registrationIdentity().registrationScope && this.deps.registrationIdentities) {
+      const previousSettings = stableJson(activeForReplace.syncTarget) === stableJson(target)
+        ? this.deps.store.get<LocalSettings>(`settings:${activeForReplace.targetId}:${this.owner!.userId}:${this.owner!.scopeKey}`) : null;
+      const replacementSettings = previousSettings ?? this.settings();
+      this.deps.store.put(this.pendingConfigurationKey(), { route: this.accountRoute,
+        changes: [{ enabled: replacementSettings.enabled, cloudSyncEnabled: replacementSettings.enabled,
+          remoteControlEnabled: this.resolveRemoteControlEnabled(replacementSettings), name: replacementSettings.name }] });
+      this.deps.store.put(`registrationSettings:${this.owner!.userId}:${this.owner!.scopeKey}`, {
+        route: this.accountRoute, previousInstallationId: this.registrationIdentity().installationId, settings: replacementSettings,
+      });
+      this.deps.registrationIdentities.replace(this.owner!, this.registrationIdentityScope());
+      this.registration = undefined;
+      this.schedule(0);
+      return;
+    }
     this.registration = result; this.capabilityReconcileAt = 0; this.permissionRetryAt = 0;
     try {
       const active = this.targets.active(this.owner!);
